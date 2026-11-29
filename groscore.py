@@ -579,8 +579,11 @@ print("GroScore will calculate a binding free energy estimate for " + str(numstr
 # A call without --restart in a run directory that has results_0.gs submits nothing
 # and only scores; without -n it takes the count the jobs were submitted with.
 scoring_only = os.path.isfile("results_0.gs") and not args.restart
+# A --restart without -n resubmits with the count the last submission used, as it
+# reuses its SLURM template: it used to fall back to the default of 5, so a run
+# submitted with -n 1 came back with GROSCORE_NUMCYCLES=5 (CAPRI round 66, T382).
 if args.numruns is None:
-  n, src = submitted_cycles(structids) if scoring_only else (None, None)
+  n, src = submitted_cycles(structids) if (scoring_only or args.restart) else (None, None)
   args.numruns = n if n else 5
   numruns_src = "from %s" % src if src else "default"
 else:
@@ -592,7 +595,7 @@ if scoring_only:
   print("Scoring only (results_0.gs exists, no --restart): %d requested cycle%s (%s)."
         % (args.numruns, "s" if args.numruns > 1 else "", numruns_src))
 else:
-  print("Each structure will undergo " + str(args.numruns) + " independent equilibration cycles (each cycle = 1 pull + 1 push).")
+  print("Each structure will undergo " + str(args.numruns) + " independent equilibration cycles (each cycle = 1 pull + 1 push; %s)." % numruns_src)
   if not args.run_local:
     # The template of the previous submission, unless --slurm says otherwise
     # (utils/slurm_settings.py). Settled before anything is written.
