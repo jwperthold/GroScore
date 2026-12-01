@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""utils/local_runner.py runs multi-slot jobs (GroScore-FE's replica-exchange legs).
+
+A leg is one MPI job with a rank per lambda state, so it is as much load as that
+many single-rank jobs and counts as that many slots ("slots": n). Pinned, with the
+real runner on job lists of jobs that record when they start and end:
+
+  [1] the pool is never over-committed: with 4 slots, a 3-slot job never runs
+      beside two single jobs, and every job runs.
+  [2] a job larger than the pool runs ALONE, once nothing else runs, and does not
+      deadlock the queue.
+  [3] "gpu_all" hands the job every GPU of the run (GROSCORE_GPU_IDS) and its grant
+      of CPU threads (GROSCORE_LEG_THREADS); an ordinary job gets neither.
+  [4] launch_local sizes the pool by the jobs' slots, not their number: one 5-slot
+      job on 1 GPU x 8 is a pool of 5, not of 1.
+  [5] the CPU-thread budget of the legs: a leg alone gets up to 4 threads per rank
+      of the free threads, less one per rank of the jobs ready beside it that fit
+      the slots left over; a leg waits for one free thread per rank while anything
+      runs, and one with more ranks than threads runs alone, oversubscribing.
+
+Run:  python3 tests/test_local_runner_slots.py
+"""
+import json, os, shutil, subprocess, sys, tempfile
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RUNNER = os.path.join(REPO, "utils", "local_runner.py")
+sys.path.insert(0, os.path.join(REPO, "utils"))
+failures = []
+
+
+def check(name, ok, detail=""):
+    print("  %-70s %s%s" % (name, "PASS" if ok else "FAIL", "" if ok else "  " + str(detail)[:300]))
+    if not ok:
+        failures.append(name)
+
+
+JOB = """#!/bin/bash
+echo "start $1 $(date +%s.%N)" >> ../events.txt
+echo "env $1 ${GROSCORE_GPU_IDS:-none} ${GROSCORE_LEG_THREADS:-none}" >> ../events.txt
+sleep $2
+echo "end $1 $(date +%s.%N)" >> ../events.txt
+"""
+
+
+def run_jobs(run, jobs, slots, ngpus=1, threads=1, cpus=64):
+    os.makedirs(run)
+    os.makedirs(os.path.join(run, "S"))
+    with open(os.path.join(run, "S", "job.sh"), "w") as f:
+        f.write(JOB)
+    os.chmod(os.path.join(run, "S", "job.sh"), 0o755)
+    spec = {"ngpus": ngpus, "slots": slots, "threads": threads, "cpu_threads": cpus,
+            "jobs": [dict({"dir": "S", "argv": ["./job.sh", j["name"], str(j.get("t", 0.4))],
+                           "log": "job_local.out"}, **{k: v for k, v in j.items() if k != "t"})
+                     for j in jobs]}
+    with open(os.path.join(run, "local_jobs.json"), "w") as f:
+        json.dump(spec, f)
+    p = subprocess.run([sys.executable, RUNNER, os.path.join(run, "local_jobs.json")], cwd=run,
+                       capture_output=True, text=True, timeout=300)
+    ev = [l.split() for l in open(os.path.join(run, "events.txt"))] \
+        if os.path.isfile(os.path.join(run, "events.txt")) else []
+    return p, ev
+
+
+def intervals(ev):
+    st = {e[1]: float(e[2]) for e in ev if e[0] == "start"}
+    en = {e[1]: float(e[2]) for e in ev if e[0] == "end"}
+    return {n: (st[n], en[n]) for n in st if n in en}
+
+
+def peak_load(iv, weight):
+    """The largest sum of weights running at one instant."""
+    pts = sorted([(a, 1, n) for n, (a, b) in iv.items()] + [(b, -1, n) for n, (a, b) in iv.items()],
+                 key=lambda x: (x[0], x[1]))
+    load = peak = 0
+    for t, d, n in pts:
+        load += d * weight[n]
+        peak = max(peak, load)
+    return peak
+
+
+work = tempfile.mkdtemp(prefix="local_runner_slots_")
+try:
+    print("\n[1] the pool is never over-committed")
+    jobs = [{"name": "a1"}, {"name": "big", "slots": 3, "t": 0.8}, {"name": "a2"},
+            {"name": "a3"}, {"name": "a4"}]
+    p, ev = run_jobs(os.path.join(work, "one"), jobs, slots=4)
+    iv = intervals(ev)
+    w = {j["name"]: j.get("slots", 1) for j in jobs}
+    check("every job ran", set(iv) == set(w), sorted(iv))
+    check("  the runner exited 0", p.returncode == 0, p.stderr[-300:])
+    check("  at most 4 slots in use at any instant (peak %s)" % peak_load(iv, w),
+          peak_load(iv, w) <= 4, iv)
+
+    print("\n[2] a job larger than the pool runs alone")
+    jobs = [{"name": "s1"}, {"name": "huge", "slots": 42, "t": 0.6}, {"name": "s2"}, {"name": "s3"}]
+    p, ev = run_jobs(os.path.join(work, "two"), jobs, slots=2)
+    iv = intervals(ev)
+    check("every job ran, none skipped", set(iv) == {"s1", "huge", "s2", "s3"}, sorted(iv))
+    a, b = iv.get("huge", (0, 0))
+    overlap = [n for n, (x, y) in iv.items() if n != "huge" and x < b and y > a]
+    check("  nothing ran beside it", not overlap, overlap)
+
+    print("\n[3] gpu_all")
+    jobs = [{"name": "leg", "slots": 2, "gpu_all": True}, {"name": "plain"}]
+    p, ev = run_jobs(os.path.join(work, "three"), jobs, slots=4, ngpus=3, threads=2)
+    env = {e[1]: e[2:] for e in ev if e[0] == "env"}
+    check("the gpu_all job sees GPUs 0,1,2 and is granted 8 CPU threads (4 per rank)",
+          env.get("leg") == ["0,1,2", "8"], env)
+    check("  an ordinary job sees neither", env.get("plain") == ["none", "none"], env)
+
+    print("\n[4] launch_local sizes the pool by slots")
+    import local_runner as LR
+    run = os.path.join(work, "four")
+    os.makedirs(os.path.join(run, "S"))
+    started = []
+    real_popen = subprocess.Popen
+
+    class FakePopen(object):
+        def __init__(self, *a, **k):
+            started.append(a)
+            self.pid = 0
+    LR.subprocess.Popen = FakePopen
+    real_gpus = LR.detected_gpus
+    LR.detected_gpus = lambda: None
+    try:
+        LR.launch_local([{"name": "leg", "dir": "S", "argv": ["true"], "slots": 5}], 1, 8, 1,
+                        rundir=run)
+    finally:
+        LR.subprocess.Popen = real_popen
+        LR.detected_gpus = real_gpus
+    spec = json.load(open(os.path.join(run, "local_jobs.json")))
+    check("one 5-slot job gets a pool of 5 (was min(8, number of jobs) = 1)",
+          spec["slots"] == 5, spec["slots"])
+
+    print("\n[5] the CPU-thread budget of the legs")
+
+    def grants(ev):
+        return {e[1]: e[3] for e in ev if e[0] == "env"}
+
+    def overlap(iv, a, b):
+        return iv[a][0] < iv[b][1] and iv[b][0] < iv[a][1]
+
+    p, ev = run_jobs(os.path.join(work, "five_a"), [{"name": "leg6", "slots": 6, "gpu_all": True}],
+                     slots=8, cpus=24)
+    check("a 6-rank leg alone on 24 threads is granted 24 (4 per rank)",
+          grants(ev).get("leg6") == "24", grants(ev))
+    p, ev = run_jobs(os.path.join(work, "five_b"), [{"name": "leg3", "slots": 3, "gpu_all": True}],
+                     slots=8, cpus=24)
+    check("  a 3-rank leg alone is granted 12, the cap of 4 per rank",
+          grants(ev).get("leg3") == "12", grants(ev))
+    p, ev = run_jobs(os.path.join(work, "five_c"),
+                     [{"name": "legA", "slots": 3, "gpu_all": True, "t": 0.8},
+                      {"name": "legB", "slots": 5, "gpu_all": True, "t": 0.8}], slots=8, cpus=12)
+    iv = intervals(ev)
+    check("legs of 3 and 5 ranks on 12 threads: the first keeps 5 for the second (7, 5)",
+          grants(ev) == {"legA": "7", "legB": "5"}, grants(ev))
+    check("  and they run side by side", set(iv) == {"legA", "legB"} and overlap(iv, "legA", "legB"), iv)
+    p, ev = run_jobs(os.path.join(work, "five_d"),
+                     [{"name": "legA", "slots": 4, "gpu_all": True, "t": 0.8},
+                      {"name": "legB", "slots": 4, "gpu_all": True, "t": 0.4}], slots=8, cpus=6)
+    iv = intervals(ev)
+    check("two 4-rank legs on 6 threads: the second waits for 4 free threads (4, then 6)",
+          grants(ev) == {"legA": "4", "legB": "6"}, grants(ev))
+    check("  so they never overlap", set(iv) == {"legA", "legB"} and not overlap(iv, "legA", "legB"), iv)
+    p, ev = run_jobs(os.path.join(work, "five_e"),
+                     [{"name": "p1", "t": 0.6}, {"name": "big", "slots": 6, "gpu_all": True},
+                      {"name": "p2", "t": 0.6}], slots=8, cpus=4)
+    iv = intervals(ev)
+    check("a 6-rank leg on 4 threads runs alone, granted all 4 (oversubscribed)",
+          grants(ev).get("big") == "4" and set(iv) == {"p1", "big", "p2"}
+          and not overlap(iv, "big", "p1") and not overlap(iv, "big", "p2"), (grants(ev), iv))
+    check("  the runner exited 0", p.returncode == 0, p.stderr[-300:])
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+
+print()
+if failures:
+    print("FAILED (%d):" % len(failures))
+    for f in failures:
+        print("  -", f)
+    sys.exit(1)
+print("all local runner slot checks passed")

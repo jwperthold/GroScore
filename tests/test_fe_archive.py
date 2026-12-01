@@ -5,28 +5,31 @@ can archive one that was left a directory, and says where and when it ran.
 bm_fe_amber_3a: the archive step printed nothing on success, never tested the
 gzip, and ran only in the task that finished the last cycle, so 1AKJ, whose tar met
 a full disk, stayed a directory that no --restart touched again. Its logs named no
-node and held no time.
+node and held no time. fe-2.0 kept the archive and counts legs of repeats instead of
+cycles: a structure is complete when every leg of every repeat 1..NUMREPEATS has its
+fe_r<R>/<leg>.done.
 
   [1] archive_structure, extracted and driven in a scratch run directory: a
       complete structure becomes <ID>.tar.gz that gzip -t passes, written as .part
       and renamed, job_run.lock and .archive.lock left out, results_analytical.d
       written, one line with the size, also in the run directory's archive.log; an
-      incomplete one, or one whose .archive.lock is taken, is left alone with the
+      incomplete one (a repeat missing, or a repeat with one leg only), or one whose
+      .archive.lock is taken, is left alone with the
       reason; a failing gzip test or tar keeps the directory, leaves no .part and no
       marker, and keeps an older <ID>.tar.gz; a directory that cannot be removed
       completely is reported as such. archive_abort says how far an interrupted
       archive got, at each stage.
   [2] job_fe.run --archive end to end: archives a complete structure (exit 0),
       refuses (exit 1, directory untouched) an incomplete one, one with an
-      <ID>.tar.gz beside it, and one whose cycle lock a live process holds; a lock
-      left by a dead process is reclaimed. The total: GROSCORE_NUMCYCLES, else
-      numruns in ../run_config.gs, else run.gs, and it says which. TERM while it
-      tars removes the .part and the marker and exits 143.
+      <ID>.tar.gz beside it, and one whose task lock (fe_r<R>/<task>.lock) a live
+      process holds; a lock left by a dead process is reclaimed. The total of
+      repeats: GROSCORE_NUMCYCLES, else numruns in ../run_config.gs, else run.gs, and
+      it says which. TERM while it tars removes the .part and the marker and exits 143.
   [3] Every task prints a start and an end line with time, host, SLURM job and the
       GPUs nvidia-smi lists; a failing, hanging or missing nvidia-smi is said so.
-      A TERM during a cycle task's wait for its setup ends it at once, and the end
+      A TERM during a prep task's wait for its setup ends it at once, and the end
       line says exit 143.
-  [4] The cycle path archives through the same function; there is one tar in the
+  [4] The leg path archives through the same function; there is one tar in the
       script; every EXIT trap releases its locks and then prints the end line, and
       every INT/TERM trap that releases a lock calls archive_abort first. job.run
       carries the same text for the banners and the archive notes, its traps end
@@ -40,6 +43,8 @@ import gzip, hashlib, os, re, shutil, signal, subprocess, sys, tarfile, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JOB = os.path.join(ROOT, "job_fe.run")
 SRC = open(JOB).read()
+sys.path.insert(0, os.path.join(ROOT, "utils"))
+import fe_protocol as P
 HOST = subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip()
 REAL_GZIP = shutil.which("gzip")
 fails = 0
@@ -67,15 +72,24 @@ def md5(path):
     return hashlib.md5(open(path, "rb").read()).hexdigest()
 
 
-def structure(run, sid, done=(1, 2), runs="A 4 1 amber19sb_opc3 1"):
-    """A finished structure directory: run.gs (2 cycles), .done markers, the
+LEGS = tuple(P.leg_names())
+NL = len(LEGS)
+
+
+def structure(run, sid, done=(1, 2), runs="A 4 1 amber19sb_opc3 1", half=()):
+    """A finished structure directory: run.gs (2 repeats), a .done marker for every
+    leg of the repeats in `done` (only the bound leg of those in `half`), the
     analytical term, some output, a held job_run.lock."""
     d = os.path.join(run, sid)
     put(os.path.join(d, "run.gs"), runs + "\n")
-    put(os.path.join(d, "boresch_analytical.gs"), "dG_release_kJ_mol -33.5\n")
-    put(os.path.join(d, "bindrevA_1_dhdl.xvg.gz"), "data\n" * 200)
+    put(os.path.join(d, "boresch_analytical.gs"),
+        "dG_release_kJ_mol -33.5\nrelease_gap_nm        1.3600\n")
+    put(os.path.join(d, "fe_r1", "unbindI", "s00", "dhdl.xvg.gz"), "data\n" * 200)
     for c in done:
-        put(os.path.join(d, "results_fe_c%d.done" % c), "")
+        for l in LEGS:
+            put(os.path.join(d, "fe_r%d" % c, "%s.done" % l), "")
+    for c in half:
+        put(os.path.join(d, "fe_r%d" % c, "bound.done"), "")
     put(os.path.join(d, "job_run.lock", "owner"), "%s:1:-\n" % HOST)
     shutil.copy(JOB, os.path.join(d, "job.run"))
     os.chmod(os.path.join(d, "job.run"), 0o755)
@@ -119,10 +133,11 @@ with tempfile.TemporaryDirectory() as tmp:
     check("archive_structure, archive_note and archive_abort are top-level functions",
           func and fn("archive_note") and fn("archive_abort"))
     PRE = ('ARCHIVE_WHY=""; ARCHIVE_PART=""; ARCHIVE_LOCK=""; ARCHIVE_LOG=""; ARCHIVE_STAGE="";'
-           ' ARCHIVE_HAD_OLD=""\n' + fn("archive_note") + fn("archive_abort") + func)
+           ' ARCHIVE_HAD_OLD=""; FE_LEGS=(%s)\n' % " ".join(LEGS)
+           + fn("archive_note") + fn("archive_abort") + func)
 
     def drive(run, sid, numcycles=2, bins=()):
-        script = (PRE + "STRUCT_ID=%s; NUMCYCLES=%d\ncd %s\narchive_structure\nrc=$?\n"
+        script = (PRE + "STRUCT_ID=%s; NUMREPEATS=%d\ncd %s\narchive_structure\nrc=$?\n"
                   'echo "RC=$rc PWD=$PWD WHY=$ARCHIVE_WHY"\n' % (sid, numcycles, os.path.join(run, sid)))
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                               env=env(*bins))
@@ -142,8 +157,8 @@ with tempfile.TemporaryDirectory() as tmp:
           os.path.isfile(arc) and subprocess.run([REAL_GZIP, "-t", arc]).returncode == 0
           and not os.path.isdir(d) and not os.path.exists(arc + ".part"))
     names = members(arc) if os.path.isfile(arc) else []
-    check("  the archive holds the cycles and leaves job_run.lock and .archive.lock out",
-          "S/results_fe_c2.done" in names and "S/.archive.lock.unrelated" in names
+    check("  the archive holds the legs and leaves job_run.lock and .archive.lock out",
+          "S/fe_r2/unbindI.done" in names and "S/.archive.lock.unrelated" in names
           and not [n for n in names if n.endswith(("job_run.lock", ".archive.lock"))
                    or "job_run.lock/" in n or ".archive.lock/" in n], names)
     size = os.path.getsize(arc) if os.path.isfile(arc) else -1
@@ -152,16 +167,24 @@ with tempfile.TemporaryDirectory() as tmp:
     check("  and archive.log in the run directory has it, with time and host",
           re.match(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4} %s %s\n$"
                    % (re.escape(HOST), re.escape(line)), alog(run)), alog(run))
-    check("  results_analytical.d/S.gs is written",
-          open(os.path.join(run, "results_analytical.d", "S.gs")).read() == "S -33.5\n")
+    check("  results_analytical.d/S.gs is written, with the release gap",
+          open(os.path.join(run, "results_analytical.d", "S.gs")).read() == "S -33.5 1.3600\n",
+          open(os.path.join(run, "results_analytical.d", "S.gs")).read())
 
     run = os.path.join(tmp, "r2")
     d = structure(run, "S", done=(1,))
     r = drive(run, "S")
     check("incomplete: returns 2 with the count, nothing written",
-          "RC=2" in r.stdout and "1 of 2 cycles have their results_fe_c<N>.done" in r.stdout
+          "RC=2" in r.stdout
+          and "%d of %d legs (2 repeat(s)) have their fe_r<R>/<leg>.done" % (NL, 2 * NL) in r.stdout
           and os.listdir(run) == ["S"] and not os.path.isdir(os.path.join(d, ".archive.lock")),
           (r.stdout, os.listdir(run)))
+    run = os.path.join(tmp, "r2b")
+    d = structure(run, "S", done=(1,), half=(2,))
+    r = drive(run, "S")
+    check("  a repeat with one leg done does not count: %d of %d legs, nothing written" % (NL + 1, 2 * NL),
+          "RC=2" in r.stdout and "%d of %d legs (2 repeat(s))" % (NL + 1, 2 * NL) in r.stdout
+          and os.listdir(run) == ["S"], (r.stdout, os.listdir(run)))
     d = structure(os.path.join(tmp, "r3"), "S")
     os.makedirs(os.path.join(d, ".archive.lock"))
     r = drive(os.path.join(tmp, "r3"), "S")
@@ -276,23 +299,24 @@ with tempfile.TemporaryDirectory() as tmp:
           os.path.isfile(arc) and not [n for n in members(arc) if "lock" in n],
           members(arc) if os.path.isfile(arc) else None)
     check("  the total came from run.gs (no run_config.gs here), and it says so",
-          "Archiving S: 2 cycles wanted (run.gs)." in r.stdout, r.stdout[-600:])
+          "Archiving S: 2 repeat(s) wanted (run.gs)." in r.stdout, r.stdout[-600:])
 
     run, d = fresh("a2", done=(1,))
     r = job(run, "S")
     check("incomplete: exit 1, says why, directory untouched, lock released",
-          r.returncode == 1 and "Not archived: 1 of 2 cycles have their results_fe_c<N>.done." in r.stdout
+          r.returncode == 1
+          and "Not archived: %d of %d legs (2 repeat(s)) have their fe_r<R>/<leg>.done." % (NL, 2 * NL) in r.stdout
           and os.path.isdir(d) and not os.path.exists(os.path.join(d, "job_run.lock"))
           and os.listdir(run) == ["S"], (r.returncode, r.stdout[-300:]))
     # run.gs keeps the -n of the first submission; run_config.gs follows -n.
     put(os.path.join(run, "run_config.gs"), "# remembered\nnumruns\t3\n")
     r = job(run, "S")
-    check("  numruns 3 in ../run_config.gs wins over run.gs (2): 1 of 3",
-          r.returncode == 1 and "3 cycles wanted (numruns in ../run_config.gs)" in r.stdout
-          and "1 of 3 cycles" in r.stdout, r.stdout[-400:])
+    check("  numruns 3 in ../run_config.gs wins over run.gs (2): %d of %d legs" % (NL, 3 * NL),
+          r.returncode == 1 and "3 repeat(s) wanted (numruns in ../run_config.gs)" in r.stdout
+          and "%d of %d legs" % (NL, 3 * NL) in r.stdout, r.stdout[-400:])
     r = job(run, "S", GROSCORE_NUMCYCLES="1")
     check("  GROSCORE_NUMCYCLES=1 wins over both: archived",
-          r.returncode == 0 and "1 cycles wanted (GROSCORE_NUMCYCLES)" in r.stdout
+          r.returncode == 0 and "1 repeat(s) wanted (GROSCORE_NUMCYCLES)" in r.stdout
           and os.path.isfile(os.path.join(run, "S.tar.gz")), r.stdout[-300:])
 
     run, d = fresh("a3")
@@ -304,21 +328,30 @@ with tempfile.TemporaryDirectory() as tmp:
           and os.path.isdir(d) and md5(os.path.join(run, "S.tar.gz")) == old, r.stdout[-300:])
 
     run, d = fresh("a4")
-    put(os.path.join(d, "results_fe_c2.lock", "owner"), "%s:%d:-\n" % (HOST, os.getpid()))
+    lk = os.path.join(d, "fe_r2", "unbindI.lock")
+    put(os.path.join(lk, "owner"), "%s:%d:-\n" % (HOST, os.getpid()))
     r = job(run, "S")
-    check("a cycle lock held by a live process: exit 1, directory untouched",
-          r.returncode == 1 and "results_fe_c2.lock is held by %s:%d:-" % (HOST, os.getpid()) in r.stdout
-          and os.path.isdir(os.path.join(d, "results_fe_c2.lock")), r.stdout[-300:])
+    check("a leg lock held by a live process: exit 1, directory untouched",
+          r.returncode == 1 and "fe_r2/unbindI.lock is held by %s:%d:-" % (HOST, os.getpid()) in r.stdout
+          and os.path.isdir(lk), r.stdout[-300:])
+    shutil.rmtree(lk)
+    lk = os.path.join(d, "fe_r1", "prep.lock")
+    put(os.path.join(lk, "owner"), "%s:%d:-\n" % (HOST, os.getpid()))
+    r = job(run, "S")
+    check("  and so does a live preparation lock",
+          r.returncode == 1 and "fe_r1/prep.lock is held by" in r.stdout and os.path.isdir(lk),
+          r.stdout[-300:])
     p = subprocess.Popen(["true"])
     p.wait()
-    shutil.rmtree(os.path.join(d, "results_fe_c2.lock"))
-    put(os.path.join(d, "results_fe_c2.lock", "owner"), "%s:%d:-\n" % (HOST, p.pid))
+    shutil.rmtree(lk)
+    lk = os.path.join(d, "fe_r2", "unbindI.lock")
+    put(os.path.join(lk, "owner"), "%s:%d:-\n" % (HOST, p.pid))
     r = job(run, "S")
-    check("a cycle lock left by a dead process: reclaimed, archived, not in the archive",
+    check("a leg lock left by a dead process: reclaimed, archived, not in the archive",
           r.returncode == 0 and "reclaiming stale lock" in r.stdout
           and os.path.isfile(os.path.join(run, "S.tar.gz"))
           and not [n for n in members(os.path.join(run, "S.tar.gz"))
-                   if "results_fe_c2.lock" in n or "job_run.lock" in n],
+                   if "unbindI.lock" in n or "job_run.lock" in n],
           r.stdout[-400:])
 
     slowtar = os.path.join(tmp, "slowtar")
@@ -399,11 +432,11 @@ with tempfile.TemporaryDirectory() as tmp:
     check("no nvidia-smi at all: said so",
           r.stdout == "  GPU: no nvidia-smi on this host\n", (r.stdout, r.stderr))
 
-    # A cycle task waiting for its setup (here forever: no setup.done) is stopped by
+    # A prep task waiting for its setup (here forever: no setup.done) is stopped by
     # a TERM to bash alone, as the local runner sends it: at once, and its end line
     # says 143. Without a TERM trap it read 'exit 1', the status of the last test.
     run, d = fresh("b3", done=())
-    p = subprocess.Popen(["bash", "./job.run", "--cycle", "1"], cwd=d, text=True,
+    p = subprocess.Popen(["bash", "./job.run", "--prep", "1"], cwd=d, text=True,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
                          env=env(GROSCORE_SETUP_POLL="30", GROSCORE_SETUP_WAIT="600"))
     time.sleep(3)                     # well inside the first 30 s sleep of the wait
@@ -420,14 +453,14 @@ with tempfile.TemporaryDirectory() as tmp:
         pass
     out, err = p.communicate(timeout=60)
     check("TERM during the setup wait: exit 143 within 3 s",
-          "waiting for shared setup of S" in out and rc == 143 and took < 3,
+          "prep r1 waiting for shared setup of S" in out and rc == 143 and took < 3,
           (rc, round(took, 1), out[-300:]))
     check("  and the end line says exit 143",
           re.search(r"^Task end: .*, exit 143, after \d+ s$", out, re.M), out[-300:])
 
     # ---------------------------------------------------------------------
     print("\n[4] one archive step, and the traps")
-    check("the cycle path calls archive_structure, then says why it did not archive",
+    check("the leg path calls archive_structure, then says why it did not archive",
           re.search(r'^  archive_structure\n  if \[\[ \$\? -eq 2 && "\$ARCHIVE_WHY" == "another task"\* \]\]; then$',
                     SRC, re.M) is not None)
     check("and the script has exactly one tar -czf", SRC.count("tar -czf") == 1, SRC.count("tar -czf"))

@@ -13,36 +13,63 @@ if [[ -n "${GROSCORE_GPU_ID:-}" ]]; then
   GPUOPT="-gpu_id $GROSCORE_GPU_ID -pin off"
 fi
 
-# Execution mode (groscore_fe.py submits setup and cycles as separate SLURM jobs so
-# the embarrassingly-parallel cycles can run as an array):
-#   --setup      run the shared setup only (stage 0 + the probe replicas +
-#                make_boresch, which defines the elastic network / restraints),
-#                then write setup.done and exit.
-#   --cycle N    wait for setup.done, then run ONLY cycle N. Safe to run many of
-#                these concurrently: every cycle starts fresh from emin_solv.gro
-#                with new velocities and writes only cycle-suffixed files.
-#   --archive    archive a structure whose cycles are all done but which is still
-#                a directory (archive_structure); runs nothing else.
-#   (no args)    legacy: setup followed by all cycles sequentially in one job.
+# Execution mode. groscore_fe.py submits the setup and, per repeat, a preparation
+# and one replica-exchange job per leg, so the legs of every repeat run side by side
+# (fe_protocol.py, WHAT A REPEAT IS):
+#   --setup        run the shared setup only (stage 0, the probe replicas and
+#                  make_boresch, which defines the interface springs, the elastic
+#                  network, the Boresch restraints and the lambda ladders), then
+#                  write setup.done and exit.
+#   --prep R       repeat R's starting states, in fe_r<R>/: the NVT ladder and the
+#                  NPT from emin_solv.gro with new velocities, then the seeding: a
+#                  short run at lambda = 0 of ramp stage A and one seeding pull per
+#                  stage, A to I, each continuing the last. Waits for setup.done.
+#                  Writes fe_r<R>/prep.done.
+#   --leg NAME R   leg NAME (bound, or unbindA .. unbindI, one per ramp stage) of
+#                  repeat R: every lambda state as one rank of mdrun -multidir
+#                  -replex, then utils/fe_analysis.py into
+#                  ../results_fe.d/<ID>_r<R>_<NAME>.gs. Waits for fe_r<R>/prep.done.
+#                  Writes fe_r<R>/<NAME>.done; the task that completes the last leg of
+#                  the last repeat archives the structure.
+#   --archive      archive a structure whose legs are all done but which is still a
+#                  directory (archive_structure); runs nothing else.
+#   (no args)      legacy: the setup, then every repeat's preparation and legs in turn.
 MODE="all"
-CYCLE_ARG=""
+REPEAT_ARG=""
+LEG_ARG=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --setup) MODE="setup"; shift ;;
     --archive) MODE="archive"; shift ;;
-    --cycle)
+    --prep)
       # Validate before shifting: `shift 2` with only one argument left fails
       # without consuming it, which would spin this loop forever.
       if [[ $# -lt 2 || -z "$2" ]]; then
-        echo "--cycle requires a cycle number"; exit 1
+        echo "--prep requires a repeat number"; exit 1
       fi
-      MODE="cycle"; CYCLE_ARG="$2"; shift 2 ;;
+      MODE="prep"; REPEAT_ARG="$2"; shift 2 ;;
+    --leg)
+      if [[ $# -lt 3 || -z "$2" || -z "$3" ]]; then
+        echo "--leg requires a leg name and a repeat number"; exit 1
+      fi
+      MODE="leg"; LEG_ARG="$2"; REPEAT_ARG="$3"; shift 3 ;;
+    --cycle)
+      echo "--cycle belongs to the fe-1.5 protocol, which this job_fe.run does not run;"
+      echo "  set the structure up again in a fresh run directory."; exit 1 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
-if [[ "$MODE" == "cycle" && ! "$CYCLE_ARG" =~ ^[0-9]+$ ]]; then
-  echo "--cycle requires a positive integer (got '$CYCLE_ARG')"; exit 1
+if [[ ( "$MODE" == "prep" || "$MODE" == "leg" ) && ! "$REPEAT_ARG" =~ ^[1-9][0-9]*$ ]]; then
+  echo "--$MODE requires a positive repeat number (got '$REPEAT_ARG')"; exit 1
 fi
+# A TASK is a prep or leg job: it never touches the setup and takes its own lock
+# (fe_r<R>/<task>.lock) instead of job_run.lock, so tasks of different repeats and
+# legs run side by side in one structure directory.
+TASK=0
+[[ "$MODE" == "prep" || "$MODE" == "leg" ]] && TASK=1
+TASK_NAME=""
+[[ "$MODE" == "prep" ]] && TASK_NAME="prep r$REPEAT_ARG"
+[[ "$MODE" == "leg" ]] && TASK_NAME="leg $LEG_ARG r$REPEAT_ARG"
 
 # ---- TASK BANNER AND ARCHIVE NOTES (the same text in job.run and job_fe.run) ----
 #
@@ -150,7 +177,7 @@ archive_abort() {
 }
 # ---- end of the task banner and archive notes both runners share ----
 
-task_banner start "job_fe.run ${MODE}${CYCLE_ARG:+ $CYCLE_ARG} in $PWD"
+task_banner start "job_fe.run ${MODE}${LEG_ARG:+ $LEG_ARG}${REPEAT_ARG:+ $REPEAT_ARG} in $PWD"
 # The end line comes from the EXIT trap, so a task stopped by INT or TERM (scancel,
 # the walltime) prints it too, with exit 130 or 143; one killed outright (KILL)
 # prints none. Every later EXIT trap of this script ends with the same call, after
@@ -304,12 +331,12 @@ run_bg() {
   local d rc
   "$@" &
   LEG_PID=$!
-  for d in "${JOB_LOCK:-}" "${CYCLE_LOCK:-}"; do
+  for d in "${JOB_LOCK:-}" "${TASK_LOCK:-}"; do
     [[ -n "$d" && -d "$d" ]] && echo "$LEG_PID $(proc_start $LEG_PID)" > "$d/leg"
   done
   wait "$LEG_PID"
   rc=$?
-  for d in "${JOB_LOCK:-}" "${CYCLE_LOCK:-}"; do
+  for d in "${JOB_LOCK:-}" "${TASK_LOCK:-}"; do
     [[ -n "$d" ]] && rm -f "$d/leg"
   done
   LEG_PID=""
@@ -349,7 +376,7 @@ release_job_lock() {
   [[ -n "$JOB_LOCK" && -d "$JOB_LOCK" ]] && rm -rf "$JOB_LOCK"
   JOB_LOCK=""
 }
-if [[ "$MODE" != "cycle" ]]; then
+if [[ "$TASK" != 1 ]]; then
   if take_lock "$PWD/job_run.lock"; then
     JOB_LOCK="$PWD/job_run.lock"
     trap '_rc=$?; release_job_lock; task_banner end "exit $_rc, after ${SECONDS} s"' EXIT
@@ -366,28 +393,12 @@ fi
 
 export GMX_MAXBACKUP=-1
 
-# COM-COM separation added during unbinding, in nm. Used twice: it sets the box
-# padding floor (the envelope grows by up to this much once protein B is pulled
-# away) and it is passed to make_boresch.py. It is tied to the pull rate by
-# rate * unbinding_time = PULL_DIST, so changing it means changing the rate and
-# the leg length together. PULL_RATE is deliberately NOT set here: the cycle
-# phase reads it back from boresch_analytical.gs so re-integrated cycles use the
-# rate they were actually run at.
-PULL_DIST=1.0
-
-# A results_fe.d row is  STRUCT_ID cycle <one field per work> RMSD, and which
-# works exist depends on how many stages the ramp has. FE_RESULT_NF is that width.
-# It is named because the completeness gate and the writer must agree on it: a
-# gate that checks fewer fields than the writer emits marks a cycle done on works
-# it never looked at, and that cycle is then dropped by groscore_fe.py and lost
-# when the structure archives. The writer asserts its own row against it, and both
-# now come from the same place, so they cannot drift apart at all.
-#
-# Sourced rather than written out: FE_PROTOCOL_ID, FE_RESULT_NF, FE_LEGS,
-# FE_LEG_MDP, FE_LEG_PULL, FE_LEG_DHDL, FE_LEG_FROM, FE_LEG_MDPS, FE_WORKS and
-# FE_WORK_FIELDS all come from utils/fe_protocol.py, which is the single definition
-# of the cycle. The runner therefore cannot disagree with the mdps that were
-# generated from it.
+# Sourced rather than written out: FE_PROTOCOL_ID, FE_PULL_DIST, the legs (FE_LEGS,
+# FE_LEG_KIND, FE_LEG_MDP, FE_LEG_SEED_MDP, FE_LEG_SEED_PS, FE_LEG_EQUIL_PS,
+# FE_LEG_PROD_PS), the exchange interval, the per-repeat equilibration and seeding
+# lengths and FE_BLOCK_MDPS all come from
+# utils/fe_protocol.py, which is the single definition of the protocol. The runner
+# therefore cannot disagree with the mdps that were generated from it.
 FE_PROTO=$(python3 "$(dirname "$0")/utils/fe_protocol.py" --shell 2>/dev/null) \
   || FE_PROTO=$(python3 ../../utils/fe_protocol.py --shell 2>/dev/null)
 if [[ -z "$FE_PROTO" ]]; then
@@ -395,49 +406,25 @@ if [[ -z "$FE_PROTO" ]]; then
   exit 1
 fi
 # The runner and the protocol are paired in both directions. The export's first
-# line exits unless this variable says the runner honours FE_LEG_FROM: a job.run
-# from before v1.5 does not set it, and evaluating this protocol it would run every
-# leg as a plain chain, boundrev2 straight after bindrevA (review CYC-2). Not
-# exported, so nothing this script starts inherits it.
-FE_RUNNER_HONOURS_START_FROM=1
+# line exits unless this variable says the runner runs replica-exchange legs: a
+# job.run of fe-1.5 or earlier does not set it, and would find none of its arrays.
+# Not exported, so nothing this script starts inherits it.
+FE_RUNNER_HREMD=1
 eval "$FE_PROTO"
-# The other direction: this runner refuses a protocol from before v1.5. That
-# protocol is consistent in itself, a plain chain through holdrev0, but it is not
-# the one this runner sets up and checks: it exports no FE_LEG_FROM and no
-# FE_PROTOCOL_ID, the settings generated from it have no npt_c_fe.mdp, and the v1.5
-# settings have no holdrev0_fe.mdp for it to run.
-if [[ ${#FE_LEG_FROM[@]} -ne ${#FE_LEGS[@]} ]]; then
-  echo "FATAL: utils/fe_protocol.py gives ${#FE_LEG_FROM[@]} leg starts (FE_LEG_FROM) for" >&2
-  echo "       ${#FE_LEGS[@]} legs; this job_fe.run needs the protocol of v1.5 or later." >&2
+# The other direction: this runner refuses a protocol that is not fe-2.0, i.e. one
+# that exports no replica-exchange legs.
+if [[ -z "${FE_PROTOCOL_ID:-}" || ${#FE_LEGS[@]} -eq 0 || -z "${FE_PULL_DIST:-}" ]]; then
+  echo "FATAL: utils/fe_protocol.py gives no replica-exchange legs (FE_LEGS) or no" >&2
+  echo "       FE_PROTOCOL_ID; this job_fe.run needs the fe-2.0 protocol." >&2
   exit 1
 fi
-if [[ -z "${FE_PROTOCOL_ID:-}" ]]; then
-  echo "FATAL: utils/fe_protocol.py names no protocol (FE_PROTOCOL_ID); this job_fe.run" >&2
-  echo "       records it in protocol_id.gs and runs no cycle without it." >&2
-  exit 1
+if [[ "$MODE" == "leg" ]] && ! printf '%s\n' "${FE_LEGS[@]}" | grep -qx -- "$LEG_ARG"; then
+  echo "--leg: '$LEG_ARG' is not a leg of protocol $FE_PROTOCOL_ID (${FE_LEGS[*]})"; exit 1
 fi
-
-# Every xvg the cycle's legs write, without the .xvg suffix. Used to gunzip them
-# back on a restart and to gzip them again afterwards; derived so that adding a
-# stage cannot leave its traces uncompressed or, worse, un-restorable.
-#
-# A leg without a dhdl channel still writes dH/dlambda: every leg mdp runs
-# free-energy = yes (make_fe_mdps.py), and with no -dhdl option mdrun -deffnm puts
-# it in <leg>_<cycle>.xvg. Those are the holds and nptrev (the integrator's 2KTF run
-# wrote holdfwd0_1.xvg, holdbfwd1_1.xvg and nptrev_1.xvg). No work comes from them,
-# but they are what a hold length is measured from (fe_protocol.py, HOLD LENGTHS),
-# so they are kept and compressed like the rest.
-fe_xvgs() {
-  local i
-  for i in "${!FE_LEGS[@]}"; do
-    [[ "${FE_LEG_PULL[$i]}" == "1" ]] && echo "${FE_LEGS[$i]}_${cycle}_pullf"
-    if [[ "${FE_LEG_DHDL[$i]}" == "1" ]]; then
-      echo "${FE_LEGS[$i]}_${cycle}_dhdl"
-    else
-      echo "${FE_LEGS[$i]}_${cycle}"
-    fi
-  done
-}
+# The distance the ramp moves the Boresch distance reference, in nm. It sets the box
+# padding floor (the solute envelope grows by up to this much along the anchor axis)
+# and is passed to make_boresch.py, which refuses any other value.
+PULL_DIST=$FE_PULL_DIST
 
 # WHY A LEG IS RETRIED IN PLACE. On VSC5 the dominant failure is not the
 # protocol and not a timeout, it is the hardware: over test13/14/15, 10 of 149
@@ -493,13 +480,14 @@ run_leg_mdrun() {
   return 1
 }
 
-# ARCHIVING A FINISHED STRUCTURE, to keep the inode count down. Once every cycle
-# 1..NUMCYCLES has its .done, the directory becomes ../<ID>.tar.gz. One task does it:
-# mkdir .archive.lock elects it, also when several cycle tasks finish at once (two
-# tasks tarring and deleting one directory would destroy it). The cycles counted are
-# 1..NUMCYCLES, as in job.run: counting every .done, those of cycles above the total
-# from an earlier, larger -n made the first task of an array that ended archive and
-# remove the directory while the others still ran in it (review S5).
+# ARCHIVING A FINISHED STRUCTURE, to keep the inode count down. Once every leg of
+# every repeat 1..NUMREPEATS has its fe_r<R>/<leg>.done, the directory becomes
+# ../<ID>.tar.gz. One task does it: mkdir .archive.lock elects it, also when several
+# leg tasks finish at once (two tasks tarring and deleting one directory would
+# destroy it). The repeats counted are 1..NUMREPEATS: counting every .done, those of
+# repeats above the total from an earlier, larger -n would let the first task that
+# ends archive and remove the directory while others still ran in it (review S5 of
+# fe-1.5, whose cycles had the same shape).
 #
 # The directory goes only behind an archive known to be whole: tar exits 0, the file
 # is not empty (a 0-byte tar once wiped a structure), and gzip -t reads it to the
@@ -520,12 +508,15 @@ run_leg_mdrun() {
 # complete or another task holds .archive.lock (why in ARCHIVE_WHY).
 ARCHIVE_WHY=""
 archive_structure() {
-  local c ndone=0 part="${STRUCT_ID}.tar.gz.part" bytes
-  for ((c = 1; c <= NUMCYCLES; c++)); do
-    [[ -f results_fe_c$c.done ]] && ndone=$((ndone + 1))
+  local c l ndone=0 nwant part="${STRUCT_ID}.tar.gz.part" bytes
+  nwant=$(( NUMREPEATS * ${#FE_LEGS[@]} ))
+  for ((c = 1; c <= NUMREPEATS; c++)); do
+    for l in "${FE_LEGS[@]}"; do
+      [[ -f fe_r$c/$l.done ]] && ndone=$((ndone + 1))
+    done
   done
-  if [[ $NUMCYCLES -le 0 || $ndone -ne $NUMCYCLES ]]; then
-    ARCHIVE_WHY="$ndone of $NUMCYCLES cycles have their results_fe_c<N>.done"
+  if [[ $NUMREPEATS -le 0 || $ndone -ne $nwant ]]; then
+    ARCHIVE_WHY="$ndone of $nwant legs ($NUMREPEATS repeat(s)) have their fe_r<R>/<leg>.done"
     return 2
   fi
   if ! mkdir .archive.lock 2>/dev/null; then
@@ -543,7 +534,7 @@ archive_structure() {
   if [[ -f boresch_analytical.gs ]]; then
     DGREL=$(awk '$1=="dG_release_kJ_mol"{print $2}' boresch_analytical.gs)
     mkdir -p ../results_analytical.d
-    echo "$STRUCT_ID $DGREL" > ../results_analytical.d/${STRUCT_ID}.gs
+    echo "$STRUCT_ID $DGREL $(awk '$1=="release_gap_nm"{print $2}' boresch_analytical.gs)" > ../results_analytical.d/${STRUCT_ID}.gs
   fi
   cd ..
   rm -f "$part"
@@ -576,41 +567,47 @@ archive_structure() {
 # Get structure ID from current directory name
 STRUCT_ID=$(basename $(pwd))
 
-# --archive: archive a structure whose cycles are all done but which is still a
-# directory. The archive step runs only at the end of the task that completes the
-# last cycle, so a structure whose archive failed there stayed a directory, and no
-# later run tried again: --restart had no cycle to submit for it (1AKJ in
-# bm_fe_amber_3a, whose tar met a full disk). groscore_fe.py --restart submits this
-# mode for such a directory, and it can be run by hand in one. It holds the job lock,
-# like a setup, and refuses (exit 1) while a cycle task holds a cycle lock (a lock
-# whose owner is shown dead is reclaimed and removed, take_lock), while
-# ../<ID>.tar.gz exists already, or while another task archives the structure.
-# The total of cycles comes from GROSCORE_NUMCYCLES (set by groscore_fe.py), else
-# from numruns in ../run_config.gs, which every invocation of groscore_fe.py
-# records, and only then from run.gs, which holds the -n of the first submission:
-# by hand after '-n <more> --restart', run.gs would let it archive a structure whose
-# later cycles are still to run.
-if [[ "$MODE" == "archive" ]]; then
+# HOW MANY REPEATS. GROSCORE_NUMCYCLES (set by groscore_fe.py from -n, which counts
+# repeats in GroScore-FE), else numruns in ../run_config.gs, which every invocation
+# of groscore_fe.py records, and only then run.gs, which holds the -n of the first
+# submission (as MAXRUNS = 2 * -n, the classic layout): by hand after
+# '-n <more> --restart', run.gs would let a task archive a structure whose later
+# repeats are still to run.
+repeats_wanted() {
   if [[ -n "${GROSCORE_NUMCYCLES:-}" ]]; then
-    NUMCYCLES=$GROSCORE_NUMCYCLES; _from="GROSCORE_NUMCYCLES"
+    NUMREPEATS=$GROSCORE_NUMCYCLES; REPEATS_FROM="GROSCORE_NUMCYCLES"
   else
-    NUMCYCLES=$(awk '$1 == "numruns" {n = $2} END {print n + 0}' ../run_config.gs 2>/dev/null)
-    _from="numruns in ../run_config.gs"
-    if [[ ! "$NUMCYCLES" =~ ^[1-9][0-9]*$ ]]; then
-      MAXRUNS=$(awk 'NF >= 2 {m = $2} END {print m + 0}' run.gs 2>/dev/null)
-      NUMCYCLES=$(( ${MAXRUNS:-0} / 2 )); _from="run.gs"
+    NUMREPEATS=$(awk '$1 == "numruns" {n = $2} END {print n + 0}' ../run_config.gs 2>/dev/null)
+    REPEATS_FROM="numruns in ../run_config.gs"
+    if [[ ! "$NUMREPEATS" =~ ^[1-9][0-9]*$ ]]; then
+      local m
+      m=$(awk 'NF >= 2 {m = $2} END {print m + 0}' run.gs 2>/dev/null)
+      NUMREPEATS=$(( ${m:-0} / 2 )); REPEATS_FROM="run.gs"
     fi
   fi
-  echo "Archiving ${STRUCT_ID}: $NUMCYCLES cycles wanted ($_from)."
+}
+
+# --archive: archive a structure whose legs are all done but which is still a
+# directory. The archive step runs only at the end of the task that completes the
+# last leg, so a structure whose archive failed there stayed a directory, and no
+# later run tried again (1AKJ in bm_fe_amber_3a, whose tar met a full disk).
+# groscore_fe.py --restart submits this mode for such a directory, and it can be
+# run by hand in one. It holds the job lock, like a setup, and refuses (exit 1)
+# while a task holds a task lock (a lock whose owner is shown dead is reclaimed and
+# removed, take_lock), while ../<ID>.tar.gz exists already, or while another task
+# archives the structure.
+if [[ "$MODE" == "archive" ]]; then
+  repeats_wanted
+  echo "Archiving ${STRUCT_ID}: $NUMREPEATS repeat(s) wanted ($REPEATS_FROM)."
   if [[ -e "../${STRUCT_ID}.tar.gz" ]]; then
     echo "Not archived: ../${STRUCT_ID}.tar.gz exists already. Compare it with this"
     echo "  directory and remove one of the two by hand."
     exit 1
   fi
-  for _lock in results_fe_c*.lock; do
+  for _lock in fe_r*/*.lock; do
     [[ -e "$_lock" ]] || continue
     if ! take_lock "$_lock"; then
-      echo "Not archived: $_lock is held by $LOCK_OWNER, so a cycle task may be working here."
+      echo "Not archived: $_lock is held by $LOCK_OWNER, so a task may be working here."
       exit 1
     fi
     rm -rf "$_lock"
@@ -623,10 +620,10 @@ if [[ "$MODE" == "archive" ]]; then
   esac
 fi
 
-# A SETUP NEVER CERTIFIES CYCLES IT DID NOT START. protocol_id.gs, written when a
-# setup completes, is what lets a cycle run (see the cycle phase), so a setup run
-# again in a directory that already holds cycles would vouch for cycles begun under
-# another setup. That is what happened to a pre-v1.5 directory whose setup.done was
+# A SETUP NEVER CERTIFIES REPEATS IT DID NOT START. protocol_id.gs, written when a
+# setup completes, is what lets a repeat run (see the repeat phase), so a setup run
+# again in a directory that already holds repeats (fe_r<R>/) or fe-1.5 cycles
+# would vouch for work begun under another setup. That is what happened to a pre-v1.5 directory whose setup.done was
 # removed: the setup rebuilt only the restraints, on the old probe, box and ligands,
 # and the unfinished v1.4 cycles went on from their old checkpoints into v1.5 legs,
 # writing rows nothing could tell from v1.5 ones (review CYC-1, reproduced with this
@@ -635,13 +632,14 @@ fi
 # and its solvated system is still there. It then rebuilds the same restraints,
 # since make_boresch.py has no random input; groscore_fe.py's setup_is_complete()
 # creates that case when it clears setup.done over a missing restraint file.
-# Every cycle starts with the grompp of nvt_1_c<N>, and npt_c<N>.* and the .done
-# markers outlive any later cleanup.
+# Every repeat lives in fe_r<R>/, and an fe-1.5 cycle started with the grompp of
+# nvt_1_c<N>; npt_c<N>.* and the .done markers outlive any later cleanup.
 cycles_started() {
-  compgen -G 'nvt_1_c[0-9]*.tpr' >/dev/null || compgen -G 'npt_c[0-9]*.*' >/dev/null \
+  compgen -G 'fe_r[0-9]*' >/dev/null \
+    || compgen -G 'nvt_1_c[0-9]*.tpr' >/dev/null || compgen -G 'npt_c[0-9]*.*' >/dev/null \
     || compgen -G 'results_fe_c[0-9]*.done' >/dev/null
 }
-if [[ "$MODE" != "cycle" && ! -f setup.done ]] && cycles_started; then
+if [[ "$TASK" != 1 && ! -f setup.done ]] && cycles_started; then
   SETUP_ID=$(head -n 1 protocol_id.gs 2>/dev/null | tr -d '[:space:]')
   WHY=""
   if [[ "$SETUP_ID" != "$FE_PROTOCOL_ID" ]]; then
@@ -650,9 +648,9 @@ if [[ "$MODE" != "cycle" && ! -f setup.done ]] && cycles_started; then
     WHY="emin_solv.gro is gone, so the setup would rebuild the system they run in"
   fi
   if [[ -n "$WHY" ]]; then
-    echo "Stage 0 refused: this directory already holds FE cycles (nvt_1_c*, npt_c* or"
-    echo "  results_fe_c*.done), and $WHY."
-    echo "  A setup here would rebuild what those cycles were started on. Set this"
+    echo "Stage 0 refused: this directory already holds FE repeats or cycles (fe_r*/,"
+    echo "  nvt_1_c*, npt_c* or results_fe_c*.done), and $WHY."
+    echo "  A setup here would rebuild what they were started on. Set this"
     echo "  structure up again in a fresh directory."
     echo $STRUCT_ID "SETUP_FAIL" >> ../results_0.gs
     exit 0
@@ -669,7 +667,7 @@ fi
 # a re-run resumes it from the finished replicas and stages, running the one that
 # died again from step 0, as its PROBE_FAIL messages say. The recovery used to fire
 # there too and threw away up to five 20 ns replicas (review S4).
-if [[ "$MODE" != "cycle" && -f conf.gro && ! -f emin_solv.gro ]] \
+if [[ "$TASK" != 1 && -f conf.gro && ! -f emin_solv.gro ]] \
    && [[ ! -f emin_vac.gro || -f box.gro ]]; then
   echo "Restart recovery: setup incomplete (conf.gro exists but emin_solv.gro missing)"
   echo "Cleaning all setup files for fresh re-run..."
@@ -684,6 +682,7 @@ if [[ "$MODE" != "cycle" && -f conf.gro && ! -f emin_solv.gro ]] \
   rm -f emin_solv_sd.tpr emin_solv_sd.gro emin_solv_sd.edr emin_solv_sd.log emin_solv_sd.trr
   rm -f emin_solv.tpr emin_solv.edr emin_solv.log emin_solv.trr
   rm -f index.ndx numpertres.gs numpertres.tmp bind.mdp nptrev.mdp bindrev.mdp
+  rm -f lambda_schedule.gs interface_contacts.gs "${FE_BLOCK_MDPS[@]}"
   rm -f boresch_failed.gs boresch_analytical.gs boresch_anchors.gs
   # Probe pass: the small-box system the production box size is measured from.
   # boxpad.gs goes with it, since a padding measured against a discarded solute
@@ -733,7 +732,7 @@ echo "FE protocol: $FE_PROTOCOL_ID"
 # the previous attempt's failure for as long as the new setup takes to reach its
 # first status write, and the array released alongside it exits on that. A
 # directory whose setup is complete gets no attempt (below), so no announcement.
-if [[ "$MODE" != "cycle" && ! -f setup.done ]]; then
+if [[ "$TASK" != 1 && ! -f setup.done ]]; then
   echo $STRUCT_ID "SETUP_RUNNING" >> ../results_0.gs
 fi
 MAXRUNS=0
@@ -757,33 +756,33 @@ done < run.gs
 
 # A completed setup is never redone, in --setup mode and in legacy mode alike:
 # make_boresch rewrites index.ndx and the leg .mdp files, which would be pulled out
-# from under any cycle task already running (e.g. if the user re-submits with
-# --restart while jobs are live). Legacy mode used to run the setup phase on every
-# start, and in a directory set up by older code that rebuilt the restraints on the
-# old probe, box and ligands and then let the unfinished cycles continue into the
-# new legs (review CYC-1). It now goes straight to its cycles, where the
-# protocol_id.gs check decides whether they may run.
-if [[ "$MODE" != "cycle" && -f setup.done ]]; then
+# from under any task already running (e.g. if the user re-submits with --restart
+# while jobs are live). Legacy mode used to run the setup phase on every start, and
+# in a directory set up by older code that rebuilt the restraints on the old probe,
+# box and ligands and then let unfinished work continue into the new legs (review
+# CYC-1). It now goes straight to its repeats, where the protocol_id.gs check
+# decides whether they may run.
+if [[ "$TASK" != 1 && -f setup.done ]]; then
   # Still refresh the top-level analytical record: it is cheap, idempotent, and
   # may be missing even though the setup is complete (e.g. the results files were
   # cleared for a fresh scoring run). Without it every structure scores PENDING.
   if [[ -f boresch_analytical.gs ]]; then
     DGREL=$(awk '$1=="dG_release_kJ_mol"{print $2}' boresch_analytical.gs)
     mkdir -p ../results_analytical.d
-    echo "$STRUCT_ID $DGREL" > ../results_analytical.d/${STRUCT_ID}.gs
+    echo "$STRUCT_ID $DGREL $(awk '$1=="release_gap_nm"{print $2}' boresch_analytical.gs)" > ../results_analytical.d/${STRUCT_ID}.gs
   fi
   SETUP_ID=$(head -n 1 protocol_id.gs 2>/dev/null | tr -d '[:space:]')
   if [[ "$SETUP_ID" != "$FE_PROTOCOL_ID" ]]; then
     [[ -n "$SETUP_ID" ]] || SETUP_ID="unrecorded (no protocol_id.gs: set up before v1.5)"
     echo "WARNING: $STRUCT_ID was set up under protocol $SETUP_ID, and this code runs"
-    echo "  $FE_PROTOCOL_ID. None of its unfinished cycles will run here; set the"
-    echo "  structure up again in a fresh directory."
+    echo "  $FE_PROTOCOL_ID. None of its legs will run here; set the structure up"
+    echo "  again in a fresh directory."
   fi
   if [[ "$MODE" == "setup" ]]; then
     echo "Setup already complete for $STRUCT_ID; nothing to do."
     exit 0
   fi
-  echo "Setup already complete for $STRUCT_ID; going on to its cycles."
+  echo "Setup already complete for $STRUCT_ID; going on to its repeats."
 fi
 
 # In array mode, wait for the one-off setup job to finish instead of terminating:
@@ -791,7 +790,7 @@ fi
 # until the setup has defined the restraints. This must happen BEFORE any setup
 # step so a task released early never races the setup job. Exit cleanly -- not by
 # error -- if the setup reported a failure for this structure.
-if [[ "$MODE" == "cycle" ]]; then
+if [[ "$TASK" == 1 ]]; then
   WAIT_MAX=${GROSCORE_SETUP_WAIT:-21600}   # seconds; default 6 h
   WAIT_INT=${GROSCORE_SETUP_POLL:-30}
   waited=0
@@ -809,21 +808,21 @@ if [[ "$MODE" == "cycle" ]]; then
     # supersede an old failure rather than inherit it.
     SETUP_STATUS=$(awk -v s="$STRUCT_ID" '$1==s{print $2}' ../results_0.gs 2>/dev/null | tail -1)
     if [[ -n "$SETUP_STATUS" && "$SETUP_STATUS" != "OK" && "$SETUP_STATUS" != "SETUP_RUNNING" ]]; then
-      echo "Setup for $STRUCT_ID failed ($SETUP_STATUS); cycle $CYCLE_ARG has nothing to run."
+      echo "Setup for $STRUCT_ID failed ($SETUP_STATUS); $TASK_NAME has nothing to run."
       exit 0
     fi
     if [[ $waited -ge $WAIT_MAX ]]; then
-      echo "Timed out after ${waited}s waiting for setup of $STRUCT_ID (cycle $CYCLE_ARG)."
+      echo "Timed out after ${waited}s waiting for setup of $STRUCT_ID ($TASK_NAME)."
       exit 1
     fi
-    [[ $waited -eq 0 ]] && echo "Cycle $CYCLE_ARG waiting for shared setup of $STRUCT_ID ..."
+    [[ $waited -eq 0 ]] && echo "$TASK_NAME waiting for shared setup of $STRUCT_ID ..."
     # In the background and waited for, so a TERM (scancel) ends the wait at once:
     # bash runs a trap only after a foreground command, but interrupts `wait`.
     sleep $WAIT_INT &
     wait $!
     waited=$((waited+WAIT_INT))
   done
-  [[ $waited -gt 0 ]] && echo "Setup ready after ${waited}s; starting cycle $CYCLE_ARG."
+  [[ $waited -gt 0 ]] && echo "Setup ready after ${waited}s; starting $TASK_NAME."
 fi
 
 # Set force field specific parameters
@@ -1070,18 +1069,18 @@ GLYCAN_PY
 # had to agree with, which is the same shape as the two temperature traps already
 # found in the scoring scripts. Deriving it removes the constant instead of
 # checking it.
-REF_T=$(awk -F= '/^ *ref_t *=/{n=split($2,a," "); print a[1]; exit}' $MDP_DIR/${FE_LEG_MDPS[0]} 2>/dev/null)
+REF_T=$(awk -F= '/^ *ref_t *=/{n=split($2,a," "); print a[1]; exit}' $MDP_DIR/${FE_LEG_MDP[0]} 2>/dev/null)
 # Both tc-grps must be at the same temperature: a two-bath setup would make "the"
 # simulation temperature ambiguous and eq.32 wrong for at least one of them.
-REF_T_ALL=$(awk -F= '/^ *ref_t *=/{gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2; exit}' $MDP_DIR/${FE_LEG_MDPS[0]} 2>/dev/null)
+REF_T_ALL=$(awk -F= '/^ *ref_t *=/{gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2; exit}' $MDP_DIR/${FE_LEG_MDP[0]} 2>/dev/null)
 if [[ -n "$REF_T_ALL" ]] && [[ $(echo "$REF_T_ALL" | tr ' ' '\n' | grep -c . ) -gt 1 ]]; then
   if [[ $(echo "$REF_T_ALL" | tr ' ' '\n' | grep -v '^$' | sort -u | wc -l) -ne 1 ]]; then
-    echo "WARNING: $MDP_DIR/${FE_LEG_MDPS[0]} couples groups to different temperatures ($REF_T_ALL);"
+    echo "WARNING: $MDP_DIR/${FE_LEG_MDP[0]} couples groups to different temperatures ($REF_T_ALL);"
     echo "  using $REF_T K for the analytical Boresch term, which is right for at most one of them."
   fi
 fi
 if ! [[ "$REF_T" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-  echo "WARNING: could not read ref_t from $MDP_DIR/${FE_LEG_MDPS[0]}; assuming 310 K for the"
+  echo "WARNING: could not read ref_t from $MDP_DIR/${FE_LEG_MDP[0]}; assuming 310 K for the"
   echo "  analytical Boresch term. If the legs do not run at 310 K, dG_release is wrong."
   REF_T=310
 fi
@@ -1125,14 +1124,17 @@ fi
 # they run, exists): one structure's cycles keep one ion set. Probe replicas that
 # already finished keep what they ran with; the probe only places the restraints and
 # sizes the box.
-if [[ "$MODE" != "cycle" && ! -f setup.done && ! -f emin_solv.gro && -f conf.gro && -f topol.top ]]; then
+if [[ "$TASK" != 1 && ! -f setup.done && ! -f emin_solv.gro && -f conf.gro && -f topol.top ]]; then
   retype_ions
 fi
 
 # Renumber PDB to have unique sequential residue numbers across chains
 # Always re-run if conf.gro doesn't exist (restart safety: cap_termini overwrites
-# chain_map.gs with post-cap numbers that become stale if setup is re-run)
-if [[ ! -f conf.gro ]]; then
+# chain_map.gs with post-cap numbers that become stale if setup is re-run).
+# Never in a task: a prep or leg task runs on a finished setup (it waited for
+# setup.done above), and in a directory without conf.gro these blocks would run
+# pdb2gmx again and rewrite topol.top under the running legs.
+if [[ "$TASK" != 1 && ! -f conf.gro ]]; then
   # What an earlier attempt left of the fusion and its failure lists describes that
   # attempt. ncaa_names below leaves out every name in ncaa_failed.gs, so a stale line
   # from a setup that died before conf.gro would hand fix_pdb.py an NCAA that
@@ -1145,7 +1147,7 @@ if [[ ! -f conf.gro ]]; then
   rm -f ligand_*.itp ligand_*.gro ligand_*.sdf ligand_manifest.gs ligand_failed.gs
   fuse_and_renumber
 fi
-if [[ ! -f conf.gro ]]; then
+if [[ "$TASK" != 1 && ! -f conf.gro ]]; then
   # Detect NCAA residues: AMBER19SB uses OpenFF parametrization; GROMOS uses FF's native PTM entries
   NCAA_FLAG=""
   if [[ $LIGAND_PARAM -eq 1 && ("$FF_BASE" == "amber19sb_opc" || "$FF_BASE" == "amber19sb_opc3") ]]; then
@@ -1383,7 +1385,7 @@ fi
 # A completed setup passed this check when it ran, so legacy mode, like --cycle,
 # does not repeat it on every start.
 bl=0
-if [[ "$MODE" != "cycle" && ! -f setup.done && ! -f conf_cutout.gro ]]; then
+if [[ "$TASK" != 1 && ! -f setup.done && ! -f conf_cutout.gro ]]; then
   # No conf.gro is a failed setup, not a broken loop: fix_pdb.py now refuses a
   # structure whose residues would merge and writes no fixed.pdb, so cap_termini.py
   # and pdb2gmx find nothing (the same guard as job.run's).
@@ -1408,7 +1410,7 @@ if [[ $bl -eq 0 ]]; then
 # restraint definition (elastic network + interface + Boresch) written into the
 # leg .mdp files. Runs once per structure: skipped entirely by --cycle tasks, and
 # by legacy mode once setup.done exists (see "A completed setup is never redone").
-if [[ "$MODE" != "cycle" && ! -f setup.done ]]; then
+if [[ "$TASK" != 1 && ! -f setup.done ]]; then
   # Stage 0: Prepare system up to emin_solv.gro
   if [[ ! -f conf_vacbox.gro ]]; then
     if [[ $CUTOUT -eq 1 ]]; then
@@ -1565,7 +1567,7 @@ with open('$CUTOUT_PDB', 'w') as f:
       # Its atom numbering is identical to the production system for atoms 1..N of
       # the solute, since only the solvent count differs, and make_boresch reads
       # geometry from -f and fluctuations from --traj as separate inputs.
-      PROBEPAD=$(awk -v r="$(awk -F= '/^ *rvdw *=/{gsub(/[ \t]/,"",$2); print $2; exit}' $MDP_DIR/${FE_LEG_MDPS[0]})" \
+      PROBEPAD=$(awk -v r="$(awk -F= '/^ *rvdw *=/{gsub(/[ \t]/,"",$2); print $2; exit}' $MDP_DIR/${FE_LEG_MDP[0]})" \
                      'BEGIN{ if (r+0 <= 0) r = 1.0; printf "%.2f", r/2 + 0.5 }')
       if [[ ! -f boxpad.gs ]]; then
         echo "Probe pass: equilibrating in a small box (-d $PROBEPAD) to measure the production box."
@@ -1744,7 +1746,7 @@ with open('$CUTOUT_PDB', 'w') as f:
         # line ends is read as the number it is.
         BOXPAD_FALLBACK=1.8
         BOXPAD_CAP=4.0
-        RVDW=$(awk -F= '/^ *rvdw *=/{gsub(/[ \t]/,"",$2); print $2; exit}' $MDP_DIR/${FE_LEG_MDPS[0]})
+        RVDW=$(awk -F= '/^ *rvdw *=/{gsub(/[ \t]/,"",$2); print $2; exit}' $MDP_DIR/${FE_LEG_MDP[0]})
         [[ -z "$RVDW" ]] && RVDW=1.0
         FLOOR=$(awk -v r="$RVDW" -v p="$PULL_DIST" 'BEGIN{printf "%.2f", r/2 + p/2}')
         if [[ -f boxpad.gs ]]; then
@@ -1900,10 +1902,11 @@ with open('$CUTOUT_PDB', 'w') as f:
   # Generate the FE pull configuration (interface + Boresch + elastic network)
   # from the equilibrated reference structure. make_boresch.py appends the full
   # pull block to each leg .mdp and emits the analytical Boresch term.
-  echo "Generating FE restraints (interface + Boresch + elastic network)."
-  # npt_c_fe.mdp goes with the leg mdps: make_boresch.py appends the elastic
-  # network to it, and every cycle's npt_c runs this copy (see the cycle phase).
-  for m in "${FE_LEG_MDPS[@]}" npt_c_fe.mdp; do cp "$MDP_DIR/$m" ./ ; done
+  echo "Generating FE restraints (interface springs + Boresch + elastic network) and lambda ladders."
+  # Every mdp a restraint block goes into, copied here: the leg templates, the
+  # seeding runs and npt_eq_fe.mdp, which carries the elastic network the bound
+  # leg's l = 0 state has. Every repeat runs these copies (see the repeat phase).
+  for m in "${FE_BLOCK_MDPS[@]}"; do cp "$MDP_DIR/$m" ./ ; done
   # Write to a temp name and promote on success. Redirecting straight into
   # numpertres.gs meant a crashed make_boresch.py still created the file the
   # checks below look for, 0 bytes and indistinguishable from a real result.
@@ -1963,7 +1966,7 @@ with open('$CUTOUT_PDB', 'w') as f:
     echo "Interface spring width ceiling pinned by run_config.gs: sd_max = $SD_MAX nm"
   fi
   python3 ../../utils/make_boresch.py -f npt_probe_cluster.gro -m chain_map.gs -T $REF_T \
-      --pull-dist $PULL_DIST --pull-rate 0.00005 \
+      --pull-dist $PULL_DIST \
       --traj "${BOR_TRAJ[@]}" --tpr "${BOR_TPR[@]}" \
       --index index.ndx index_probe.ndx \
       --topol topol_probe.top --readback-index index_probe.ndx \
@@ -1971,11 +1974,11 @@ with open('$CUTOUT_PDB', 'w') as f:
   MB_RC=$?
   # make_boresch.py stopped on purpose: flag the structure and stop. Every one of
   # its aborts writes the reason as the first line of boresch_failed.gs, and only
-  # some of them are about the anchors: NPT_C_MDP_MISSING, LEG_MDP_MISSING,
-  # PROTOCOL_BLOCK_MISSING/INVALID and PULL_DIST_MISMATCH are about the checkout,
-  # INPUT_FRAME_SPLIT about the reference frame. A fixed "anchor selection failed"
-  # made a checkout without npt_c_fe.mdp read as an anchor failure of every
-  # structure (review CYC-6), so the reason is printed as written.
+  # some of them are about the anchors: LEG_MDP_MISSING, PROTOCOL_BLOCK_MISSING
+  # and PULL_DIST_MISMATCH are about the checkout, INPUT_FRAME_SPLIT about the
+  # reference frame. A fixed "anchor selection failed" made a checkout without one
+  # of its mdps read as an anchor failure of every structure (review CYC-6), so the
+  # reason is printed as written.
   if [[ -f boresch_failed.gs ]]; then
     BF_REASON=$(head -n 1 boresch_failed.gs | tr -d '\r')
     echo "Stage 0 failed: make_boresch.py stopped with ${BF_REASON:-no reason recorded}"
@@ -2005,7 +2008,7 @@ with open('$CUTOUT_PDB', 'w') as f:
   if [[ -f boresch_analytical.gs ]]; then
     DGREL=$(awk '$1=="dG_release_kJ_mol"{print $2}' boresch_analytical.gs)
     mkdir -p ../results_analytical.d
-    echo "$STRUCT_ID $DGREL" > ../results_analytical.d/${STRUCT_ID}.gs
+    echo "$STRUCT_ID $DGREL $(awk '$1=="release_gap_nm"{print $2}' boresch_analytical.gs)" > ../results_analytical.d/${STRUCT_ID}.gs
   fi
 
   # Post-condition before the marker goes down. setup.done is the only gate the
@@ -2019,15 +2022,20 @@ with open('$CUTOUT_PDB', 'w') as f:
   [[ -s numpertres.gs ]]         || SETUP_MISSING="$SETUP_MISSING numpertres.gs"
   [[ -s boresch_analytical.gs ]] || SETUP_MISSING="$SETUP_MISSING boresch_analytical.gs"
   [[ -s boresch_anchors.gs ]]    || SETUP_MISSING="$SETUP_MISSING boresch_anchors.gs"
-  for m in "${FE_LEG_MDPS[@]}"; do
+  for l in "${FE_LEGS[@]}"; do
+    awk -v l="$l" '$1 == l && $2 + 0 >= 2 {ok = 1} END {exit !ok}' lambda_schedule.gs 2>/dev/null \
+      || SETUP_MISSING="$SETUP_MISSING lambda_schedule.gs:$l"
+  done
+  for m in "${FE_BLOCK_MDPS[@]}"; do
+    [[ "$m" == npt_eq_fe.mdp ]] && continue
     grep -q '^pull-ngroups' "$m" 2>/dev/null || SETUP_MISSING="$SETUP_MISSING $m:pull-block"
   done
-  # npt_c_fe.mdp ships with 'pull = yes' and no coordinates, which grompp refuses,
+  # npt_eq_fe.mdp ships with 'pull = yes' and no coordinates, which grompp refuses,
   # so make_boresch.py must have either appended the elastic network or switched
   # pull off for a structure without one. Neither means it never touched the file.
-  if ! grep -q '^pull-ngroups' npt_c_fe.mdp 2>/dev/null \
-     && ! grep -Eq '^pull[[:space:]]*=[[:space:]]*no([[:space:]]|;|$)' npt_c_fe.mdp 2>/dev/null; then
-    SETUP_MISSING="$SETUP_MISSING npt_c_fe.mdp:elastic-network-block"
+  if ! grep -q '^pull-ngroups' npt_eq_fe.mdp 2>/dev/null \
+     && ! grep -Eq '^pull[[:space:]]*=[[:space:]]*no([[:space:]]|;|$)' npt_eq_fe.mdp 2>/dev/null; then
+    SETUP_MISSING="$SETUP_MISSING npt_eq_fe.mdp:elastic-network-block"
   fi
   if [[ -n "$SETUP_MISSING" ]]; then
     echo "Stage 0 failed: setup produced no usable restraints; missing or empty:$SETUP_MISSING"
@@ -2035,9 +2043,9 @@ with open('$CUTOUT_PDB', 'w') as f:
     exit 0
   fi
 
-  # Setup finished: record the protocol it was built for, then release any --cycle
-  # tasks waiting on the marker. In that order, so a released task always finds the
-  # record: a cycle runs only under the protocol its setup names (see the cycle
+  # Setup finished: record the protocol it was built for, then release any tasks
+  # waiting on the marker. In that order, so a released task always finds the
+  # record: a repeat runs only under the protocol its setup names (see the repeat
   # phase), and only a completed setup writes it.
   echo "$FE_PROTOCOL_ID" > protocol_id.gs
   touch setup.done
@@ -2048,10 +2056,10 @@ with open('$CUTOUT_PDB', 'w') as f:
 fi
 # ===== END SETUP PHASE =================================================
 
-# ===== CYCLE PHASE =====================================================
+# ===== REPEAT PHASE ====================================================
 # A local force field with NCAA / FeS entries lives in the structure directory.
 # The setup phase exports GMXLIB inside its own block, so re-export it here for
-# --cycle tasks that skip that block, otherwise grompp cannot resolve the include.
+# tasks that skip that block, otherwise grompp cannot resolve the include.
 if [[ -d amber19sb.ff ]]; then
   if [[ -n "${GMXLIB:-}" ]]; then
     export GMXLIB="$(pwd):${GMXLIB}"
@@ -2060,572 +2068,443 @@ if [[ -d amber19sb.ff ]]; then
   fi
 fi
 
-# Read NUMPERTRES for integration
-if [[ ! -s numpertres.gs ]]; then
-  echo "numpertres.gs is missing or empty; setup did not define the restraints."
+if [[ ! -s numpertres.gs || ! -s lambda_schedule.gs ]]; then
+  echo "numpertres.gs or lambda_schedule.gs is missing or empty; setup did not define the"
+  echo "  restraints and ladders."
   exit 1
 fi
-while read -r a b
-do
-  NUMPERTRES=$a
-done < numpertres.gs
 
-# Pull rate this structure was set up with. integrate.py turns the time integral
-# of the pull force into work by multiplying by the rate, so it must match the
-# rate written into the .mdp -- read it back rather than hard-coding, so cycles
-# re-integrated later (backfill/repair) use the rate they were actually run at.
-PULL_RATE=$(awk '$1=="pull_rate_nm_ps"{print $2}' boresch_analytical.gs 2>/dev/null)
-if [[ -z "$PULL_RATE" ]]; then
-  PULL_RATE=0.00005
+# Independent repeats (fe_protocol.py, WHAT A REPEAT IS): each one a fresh NVT
+# ladder and NPT from emin_solv.gro with new velocities, its own seeding pull, and
+# both legs. GROSCORE_NUMCYCLES (exported by groscore_fe.py from -n) wins over
+# run.gs, so the total can be raised later, including for archived structures.
+repeats_wanted
+if [[ "$TASK" == 1 && $REPEAT_ARG -gt $NUMREPEATS ]]; then
+  echo "Repeat $REPEAT_ARG exceeds the $NUMREPEATS wanted ($REPEATS_FROM); nothing to do."
+  exit 0
 fi
 
-# Independent equilibration cycles
-# Each cycle: a fresh equilibration (the NVT ladder and npt_c), then the legs of
-# fe_protocol.legs() in order. Cycles are independent (each restarts from
-# emin_solv.gro with new velocities), so they can run concurrently as separate
-# array tasks.
-# Total number of cycles wanted. GROSCORE_NUMCYCLES (exported by the generated
-# SLURM script) takes precedence over run.gs so the total can be raised later to
-# add cycles -- including for archived structures, whose run.gs cannot be
-# rewritten from outside the tarball.
-NUMCYCLES=${GROSCORE_NUMCYCLES:-$((MAXRUNS/2))}
-if [[ "$MODE" == "cycle" ]]; then
-  if [[ $CYCLE_ARG -gt $NUMCYCLES ]]; then
-    echo "Cycle $CYCLE_ARG exceeds NUMCYCLES=$NUMCYCLES; nothing to do."
-    exit 0
+# A REPEAT RUNS ONLY ON A SETUP OF THIS PROTOCOL. protocol_id.gs is written when a
+# setup completes; a directory without it, or naming another protocol, holds a box,
+# ligands, probe and restraints that belong to that protocol. Checked by every task
+# and by the legacy loop before anything is grompp'd.
+protocol_ok() {
+  local sid why=""
+  sid=$(head -n 1 protocol_id.gs 2>/dev/null | tr -d '[:space:]')
+  if [[ -z "$sid" ]]; then
+    why="this directory has no protocol_id.gs, so its setup predates v1.5 (or the record was deleted)"
+  elif [[ "$sid" != "$FE_PROTOCOL_ID" ]]; then
+    why="this directory was set up for protocol $sid, and this code runs $FE_PROTOCOL_ID"
   fi
-  CYCLE_START=$CYCLE_ARG
-  CYCLE_END=$CYCLE_ARG
+  [[ -z "$why" ]] && return 0
+  echo "$1 FAILED: $why."
+  echo "  Set this structure up again in a fresh directory: its probe, box, ligands and"
+  echo "  restraints all belong to that setup."
+  return 1
+}
+
+# The ladder of a leg, from lambda_schedule.gs (fields 6 on).
+ladder() {
+  awk -v l="$1" '$1 == l {for (i = 6; i <= NF; i++) printf "%s%s", $i, (i < NF ? " " : "\n"); exit}' lambda_schedule.gs
+}
+mdp_param() {
+  awk -F= -v k="$2" '{key = $1; gsub(/[ \t]/, "", key); if (key == k) {v = $2; sub(/;.*/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit}}' "$1"
+}
+leg_index() {
+  local i
+  for i in "${!FE_LEGS[@]}"; do [[ "${FE_LEGS[$i]}" == "$1" ]] && { echo $i; return 0; }; done
+  return 1
+}
+
+DT=$(mdp_param "${FE_LEG_MDP[0]}" dt)
+[[ -n "$DT" ]] || DT=0.004
+REPLEX_STEPS=$(awk -v p="$FE_REPLEX_PS" -v d="$DT" 'BEGIN{printf "%d", p / d + 0.5}')
+
+# HOW A LADDER RUNS. Every state is one rank of one MPI mdrun, -multidir over the
+# state directories and -replex every FE_REPLEX_PS: mdrun swaps the configurations
+# of neighbouring states itself, from the energy differences every state computes
+# to every other (calc-lambda-neighbors = -1). That needs an MPI build of GROMACS
+# (thread-MPI cannot run several simulations), named by GROSCORE_GMX_MPI (default
+# gmx_mpi), and its launcher, GROSCORE_MPIRUN (default srun under SLURM, mpirun
+# otherwise), which gets '-n <states>'. Each rank runs hremd_ntomp OpenMP threads
+# (below). GPUs: under SLURM mdrun spreads
+# the ranks over the GPUs the job was given; with --run-local, GROSCORE_GPU_IDS
+# (all of the run's GPUs, comma-separated) or GROSCORE_GPU_ID is passed as -gpu_id.
+# GROMACS runs the update on the CPU under replica exchange.
+# GROSCORE_MDRUN_EXTRA is appended to every mdrun of this phase (e.g. '-nb cpu' for
+# a test without a GPU).
+GMX_MPI=${GROSCORE_GMX_MPI:-gmx_mpi}
+if [[ -n "${GROSCORE_MPIRUN:-}" ]]; then
+  MPIRUN=$GROSCORE_MPIRUN
+elif [[ -n "${SLURM_JOB_ID:-}" ]]; then
+  MPIRUN="srun"
 else
-  CYCLE_START=1
-  CYCLE_END=$NUMCYCLES
+  MPIRUN="mpirun"
 fi
-  # A cycle must never be executed by two processes at once. It can happen with
-  # no bug anywhere: kill a local runner and its gmx children survive as orphans,
-  # then the next start re-queues that cycle (it has no complete result, which is
-  # indistinguishable from "dead") and two mdruns write the same -deffnm files,
-  # in place, at independent offsets. Nothing downstream can detect the resulting
-  # garbage. Each cycle therefore takes its own lock, with take_lock (top of this
-  # file), the same mkdir election and host:pid:job owner the setup lock uses.
-  CYCLE_LOCK=""
-  release_cycle_lock() {
-    [[ -n "$CYCLE_LOCK" && -d "$CYCLE_LOCK" ]] && rm -rf "$CYCLE_LOCK"
-    CYCLE_LOCK=""
-  }
-  # One set of traps for both locks, since a second `trap ... EXIT` replaces the
-  # first. INT and TERM exit after releasing, for the reason at the setup lock:
-  # this trap used not to, so a TERM let the cycle carry on, and in legacy mode
-  # start the next cycle's legs, until the KILL that follows it.
-  trap '_rc=$?; release_cycle_lock; release_job_lock; task_banner end "exit $_rc, after ${SECONDS} s"' EXIT
-  trap 'stop_leg; archive_abort; release_cycle_lock; release_job_lock; exit 130' INT
-  trap 'stop_leg; archive_abort; release_cycle_lock; release_job_lock; exit 143' TERM
+# OPENMP THREADS PER RANK. A ladder fills the CPU threads it may use, at most
+# HREMD_MAX_NTOMP per rank: hremd_ntomp NS gives the largest c <= 4 for which every
+# node holds its ranks at c threads each (the sum over nodes of floor(threads / c)
+# is at least NS), else 1. Only a ladder with more ranks than threads oversubscribes,
+# at 1 thread per rank. The threads it may use (leg_cpus, one number per node):
+#   --run-local      GROSCORE_LEG_THREADS, the share local_runner.py granted the leg
+#                    (the free threads, less what the jobs ready beside it need)
+#   SLURM            the job's allocation, SLURM_JOB_CPUS_PER_NODE ("16(x2),8"); srun
+#                    is given -c explicitly (SRUN_CPUS_PER_TASK), so each rank is
+#                    bound to as many CPUs as it runs threads
+#   by hand          every CPU thread of this machine (nproc, OMP_NUM_THREADS aside)
+# GROSCORE_HREMD_NTOMP, when set, is used as it is.
+HREMD_MAX_NTOMP=4
+leg_cpus() {
+  if [[ "${GROSCORE_LEG_THREADS:-}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "$GROSCORE_LEG_THREADS"
+  elif [[ -n "${SLURM_JOB_ID:-}" && -n "${SLURM_JOB_CPUS_PER_NODE:-}" ]]; then
+    tr ',' '\n' <<< "$SLURM_JOB_CPUS_PER_NODE" \
+      | sed -E 's/^([0-9]+)\(x([0-9]+)\)$/\1 \2/; s/^([0-9]+)$/\1 1/' \
+      | awk 'NF == 2 {for (i = 0; i < $2; i++) printf "%d ", $1} END {print ""}'
+  else
+    env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc
+  fi
+}
+leg_cpus_source() {
+  if [[ "${GROSCORE_LEG_THREADS:-}" =~ ^[1-9][0-9]*$ ]]; then echo "the local runner granted"
+  elif [[ -n "${SLURM_JOB_ID:-}" && -n "${SLURM_JOB_CPUS_PER_NODE:-}" ]]; then echo "the SLURM allocation holds"
+  else echo "this machine has"
+  fi
+}
+hremd_ntomp() {
+  local c
+  if [[ -n "${GROSCORE_HREMD_NTOMP:-}" ]]; then
+    echo "$GROSCORE_HREMD_NTOMP"; return 0
+  fi
+  c=$(leg_cpus | awk -v ns="$1" -v cap=$HREMD_MAX_NTOMP '
+    {for (c = cap; c > 1; c--) {s = 0; for (i = 1; i <= NF; i++) s += int($i / c)
+                                if (s >= ns) {print c; exit}}
+     print 1; exit}')
+  [[ "$c" =~ ^[1-9][0-9]*$ ]] || c=1
+  echo "$c"
+}
+HREMD_GPUOPT=""
+if [[ -n "${GROSCORE_GPU_IDS:-}" ]]; then
+  HREMD_GPUOPT="-gpu_id $GROSCORE_GPU_IDS -pin off"
+elif [[ -n "${GROSCORE_GPU_ID:-}" ]]; then
+  HREMD_GPUOPT="-gpu_id $GROSCORE_GPU_ID -pin off"
+fi
+MDRUN_EXTRA=(${GROSCORE_MDRUN_EXTRA:-})
 
-  # A cycle does not start in a directory that is being archived (.archive.lock): a
-  # task queued under a larger -n would otherwise run its legs in a directory the
-  # archive is about to remove. Checked once the cycle lock is held, which an
-  # --archive job looks for before it takes .archive.lock.
-  claim_cycle() {
-    local lock=results_fe_c$1.lock
-    if take_lock "$lock"; then
-      CYCLE_LOCK="$lock"
-      if [[ -d .archive.lock ]]; then
-        release_cycle_lock
-        echo "Cycle $1: $STRUCT_ID is being archived (.archive.lock) - skipping."
-        echo "  If no task archives it, remove $STRUCT_ID/.archive.lock and any"
-        echo "  ../$STRUCT_ID.tar.gz.part by hand."
-        return 1
-      fi
-      return 0
+# One task at a time per repeat and task. A repeat's preparation and each of its
+# legs take their own lock, fe_r<R>/<task>.lock, with take_lock (top of this file):
+# the mkdir election and host:pid:job owner every lock here uses, reclaimed only
+# from an owner shown to be gone. Two mdruns on one state directory would write the
+# same files in place at independent offsets, and nothing downstream could tell.
+TASK_LOCK=""
+release_task_lock() {
+  [[ -n "$TASK_LOCK" && -d "$TASK_LOCK" ]] && rm -rf "$TASK_LOCK"
+  TASK_LOCK=""
+}
+trap '_rc=$?; release_task_lock; release_job_lock; task_banner end "exit $_rc, after ${SECONDS} s"' EXIT
+trap 'stop_leg; archive_abort; release_task_lock; release_job_lock; exit 130' INT
+trap 'stop_leg; archive_abort; release_task_lock; release_job_lock; exit 143' TERM
+claim_task() {
+  local lock=$1
+  mkdir -p "$(dirname "$lock")"
+  if take_lock "$lock"; then
+    TASK_LOCK="$lock"
+    if [[ -d .archive.lock ]]; then
+      release_task_lock
+      echo "$2: $STRUCT_ID is being archived (.archive.lock) - skipping."
+      echo "  If no task archives it, remove $STRUCT_ID/.archive.lock and any"
+      echo "  ../$STRUCT_ID.tar.gz.part by hand."
+      return 1
     fi
-    echo "Cycle $1: already running elsewhere (owner $LOCK_OWNER) - skipping."
-    echo "  If that job is gone and squeue cannot say so, remove $lock by hand."
-    return 1
-  }
+    return 0
+  fi
+  echo "$2: already running elsewhere (owner $LOCK_OWNER) - skipping."
+  echo "  If that job is gone and squeue cannot say so, remove $lock by hand."
+  return 1
+}
 
-  # Every leg must leave its own .gro. A leg that dies leaves no .gro but it does
-  # leave a checkpoint, and the next grompp reads that checkpoint quite happily,
-  # which is how a crashed 5 ns hold once produced a full set of works from a
-  # state the simulation never reached: eight cycles were recorded as complete
-  # with holds of 1946 to 4676 ps. Checking between legs stops a failure from
-  # propagating into plausible-looking numbers instead of stopping the cycle.
-  require_gro() {
-    [[ -f "$1.gro" ]] && return 0
-    echo "Cycle $cycle FAILED: leg $1 produced no $1.gro (see $1.log)."
-    echo "  Skipping the rest of this cycle. The next run will retry it."
-    return 1
-  }
+require_gro() {
+  [[ -f "$1.gro" ]] && return 0
+  echo "FAILED: $1 produced no $1.gro (see $1.log)."
+  return 1
+}
+# THE MOVING PULL REFERENCES NEED GROMACS MERGE REQUEST 6572. The stage blocks carry
+# pull-coordN-initB, which only a GROMACS with that change reads. Any other grompp
+# meets it as an unknown key, warns, and drops it, and the -maxwarn every grompp here
+# runs with lets that through: every state would then hold each reference fixed at
+# init, a stage ladder of the wrong Hamiltonian that nothing downstream could tell
+# from the right one. So the log of every grompp of a block that carries initB is
+# searched for that warning, and the task stops on it. (A tpr written by that grompp
+# cannot be read by an mdrun without it either, but a stock grompp + stock mdrun
+# would run.)
+grompp_logged() {
+  local log=$1; shift
+  gmx grompp "$@" > "$log" 2>&1
+  local rc=$?
+  if grep -Eq "Unknown left-hand 'pull-coord[0-9]+-initB'" "$log"; then
+    echo "FAILED: $(command -v gmx) does not know pull-coordN-initB ($log). The stage"
+    echo "  ladders move their pull references with it, which needs GROMACS with merge"
+    echo "  request 6572 (https://gitlab.com/gromacs/gromacs/-/merge_requests/6572);"
+    echo "  put such a build first on PATH, for gmx and for $GMX_MPI."
+    return 2
+  fi
+  [[ $rc -eq 0 ]] && return 0
+  tail -n 20 "$log" | sed 's/^/    /'
+  return 1
+}
 
-  # eq_stage OUT MDP FROM TIMEOUT [grompp options]: one stage of the cycle's
-  # equilibration, run unless it has its .gro. FROM is the stage it continues ('' =
-  # start from emin_solv.gro with the mdp's fresh velocities); its checkpoint is read
-  # only once FROM has its .gro. The tpr is built anew each time and the stage runs
-  # from step 0 (run_leg_mdrun), so a stage that died is never continued, and no
-  # stage is ever built from one that did not finish. The ladder used to grompp each
-  # stage from the checkpoint of the one before whether that had finished or not.
-  eq_stage() {
-    local out=$1 mdp=$2 from=$3 tmo=$4; shift 4
-    [[ -f $out.gro ]] && return 0
-    rm -f $out.tpr
-    if [[ -n "$from" ]]; then
-      require_gro $from || return 1
-      gmx grompp -r emin_solv.gro -f $mdp -c $from.tpr -t $from.cpt -p topol.top -o $out "$@" -maxwarn 10
-    else
-      gmx grompp -r emin_solv.gro -f $mdp -c emin_solv.gro -p topol.top -o $out "$@" -maxwarn 10
-    fi
-    run_leg_mdrun $out $tmo
-    require_gro $out
-  }
+# One equilibration stage: grompp from the previous stage's checkpoint (or from
+# emin_solv.gro), then mdrun from step 0 (run_leg_mdrun).
+eq_stage() {
+  local out=$1 mdp=$2 from=$3 tmo=$4; shift 4
+  [[ -f $out.gro ]] && return 0
+  rm -f $out.tpr
+  if [[ -n "$from" ]]; then
+    require_gro $from || return 1
+    grompp_logged $out.grompp.log -r emin_solv.gro -f $mdp -c $from.tpr -t $from.cpt -p topol.top \
+        -o $out -po $out.mdout.mdp "$@" -maxwarn 10 || { rm -f $out.tpr; return 1; }
+  else
+    grompp_logged $out.grompp.log -r emin_solv.gro -f $mdp -c emin_solv.gro -p topol.top \
+        -o $out -po $out.mdout.mdp "$@" -maxwarn 10 || { rm -f $out.tpr; return 1; }
+  fi
+  run_leg_mdrun $out $tmo "${MDRUN_EXTRA[@]}"
+  require_gro $out
+}
 
+# THE SEEDING. Each ramp stage's ladder starts from frames of a seeding pull through
+# that stage: the stage's block with its lambda moved linearly from 0 to 1
+# (delta-lambda) over FE_LEG_SEED_PS, so the seed passes every state's Hamiltonian
+# at a known step. The stages are chained A to I, each continuing the last (the end
+# of one stage is the start of the next, the same Hamiltonian), from seed_eq, a run
+# at lambda = 0 of stage A. Its nsteps is a whole multiple of FE_SEED_FRAMES,
+# nstxout = nstvout is one share, and frame f of seed_<leg>.trr (x, v and box, at
+# t = f * share * dt; tinit = 0) sits at local lambda f / FE_SEED_FRAMES. A state
+# starts from the frame nearest its lambda.
+seed_share() {
+  local li=$1
+  awk -v p="${FE_LEG_SEED_PS[$li]}" -v n="$FE_SEED_FRAMES" -v d="$DT" \
+    'BEGIN{s = int(p / n / d + 0.5); if (s < 1) s = 1; print s}'
+}
 
-  CYCLE_FAILED=0
-  cycle=$CYCLE_START
-  while [[ $cycle -le $CYCLE_END ]]; do
-    if ! claim_cycle $cycle; then
-      cycle=$((cycle+1))
-      continue
-    fi
-    echo "=== FE cycle $cycle of $NUMCYCLES ==="
-
-    # NO CYCLE RUNS ON A SETUP OF ANOTHER PROTOCOL. A setup writes the leg mdps,
-    # npt_c_fe.mdp and the restraints for the protocol it was built under, and
-    # records that protocol in protocol_id.gs when it completes. A cycle with
-    # anything left to run goes on only if the record names the protocol this code
-    # runs (fe_protocol.PROTOCOL_ID). The check covers every leg, not only npt_c, so
-    # a cycle that had finished npt_c or any later leg under an older setup cannot
-    # go on into this protocol's legs: in a pre-v1.5 directory run in legacy mode, or
-    # set up again after its setup.done was removed, the unfinished v1.4 cycles went
-    # on from their old checkpoints, an npt_c without the elastic network and a
-    # boundrev2 resumed from a checkpoint that had started at the end of holdrev0,
-    # and wrote valid-looking rows (review CYC-1).
-    # npt_c then runs ./npt_c_fe.mdp, the structure's own copy that make_boresch.py
-    # completed with the elastic network, and there is no fallback to the settings
-    # tree's npt_fe.mdp: that would run the old, network-free npt_c without a word.
-    # A cycle whose legs are all done still integrates below, so the results of an
-    # old directory can be recomputed; groscore_fe.py records the protocol of a run
-    # directory in run_config.gs.
-    CYCLE_TODO=0
-    [[ -f npt_c${cycle}.gro ]] || CYCLE_TODO=1
-    for _leg in "${FE_LEGS[@]}"; do
-      [[ -f ${_leg}_${cycle}.gro ]] || CYCLE_TODO=1
-    done
-    if [[ $CYCLE_TODO -eq 1 ]]; then
-      SETUP_ID=$(head -n 1 protocol_id.gs 2>/dev/null | tr -d '[:space:]')
-      WHY=""
-      if [[ -z "$SETUP_ID" ]]; then
-        WHY="this directory has no protocol_id.gs, so its setup predates v1.5 (or the record was deleted)"
-      elif [[ "$SETUP_ID" != "$FE_PROTOCOL_ID" ]]; then
-        WHY="this directory was set up for protocol $SETUP_ID, and this code runs $FE_PROTOCOL_ID"
-      elif [[ ! -f npt_c_fe.mdp ]]; then
-        WHY="./npt_c_fe.mdp is missing, although protocol_id.gs says the setup completed under this protocol"
-      fi
-      if [[ -n "$WHY" ]]; then
-        echo "Cycle $cycle FAILED: $WHY."
-        echo "  Set this structure up again in a fresh directory: its probe, box, ligands"
-        echo "  and restraints all belong to that setup."
-        if [[ "$SETUP_ID" != "$FE_PROTOCOL_ID" ]]; then
-          echo "  Removing setup.done does not help: a setup run again here would rebuild"
-          echo "  only the restraints, so it refuses to run beside cycles it did not start."
-        fi
-        CYCLE_FAILED=1; release_cycle_lock; cycle=$((cycle+1)); continue
-      fi
-    fi
-
-    # Full equilibration for this cycle (NVT 1-5 + NPT), one eq_stage each.
-    #
-    # npt_c is the bound-state ensemble boundfwd starts from, and Crooks assumes
-    # those initial states are drawn from the true equilibrium distribution, so
-    # this leg has to run under a barostat that has one. C-rescale does, and
-    # being first order it also settles the box off the NVT ladder without a
-    # separate weak-coupling stage.
-    #
-    # It must also run the Hamiltonian boundfwd1 starts with, H(lambda = 0) of
-    # the bound block, and that includes the elastic network. Through v1.4 it
-    # ran $MDP_DIR/npt_fe.mdp with no pull code at all: the network came on at
-    # full strength at t = 0 of boundfwd1, a median 299 kJ/mol never recorded,
-    # and 20 of 920 pass-2 cycles died at the boundfwd1 grompp on a network pair
-    # that had drifted beyond 0.49 times the box during the 20 ns
-    # (bm_fe_amber_2/_ana/digest/fu3.txt F10, qc.txt npt_c_elastic_network_off).
-    #
-    # 600m, not the 60m every short stage uses: npt_c runs ./npt_c_fe.mdp for
-    # 20 ns (it was 1 ns, then 10). Since a retry starts from step 0, the limit
-    # must hold a whole npt_c on the slowest node; the longest measured was
-    # 457.6 min (1OPH npt_c11, 275k atoms, bm_fe_amber_3a).
-    if [[ ! -f npt_c${cycle}.gro ]]; then
-      echo "Running full equilibration for cycle $cycle"
-      if ! { eq_stage nvt_1_c${cycle} $MDP_DIR/nvt_1.mdp "" 60m \
-             && eq_stage nvt_2_c${cycle} $MDP_DIR/nvt_2.mdp nvt_1_c${cycle} 60m \
-             && eq_stage nvt_3_c${cycle} $MDP_DIR/nvt_3.mdp nvt_2_c${cycle} 60m \
-             && eq_stage nvt_4_c${cycle} $MDP_DIR/nvt_4.mdp nvt_3_c${cycle} 60m \
-             && eq_stage nvt_5_c${cycle} $MDP_DIR/nvt_5.mdp nvt_4_c${cycle} 60m -n index.ndx \
-             && eq_stage npt_c${cycle} ./npt_c_fe.mdp nvt_5_c${cycle} 600m -n index.ndx; }; then
-        CYCLE_FAILED=1; release_cycle_lock; cycle=$((cycle+1)); continue
-      fi
-    fi
-
-    require_gro npt_c${cycle} || { CYCLE_FAILED=1; release_cycle_lock; cycle=$((cycle+1)); continue; }
-
-    # === The FE legs, driven by utils/fe_protocol.py ===
-    #
-    # The sequence is NOT written out here. It is emitted by fe_protocol.py, which
-    # is the single definition of the cycle, so the runner cannot fall out of step
-    # with the mdps make_fe_mdps.py generated from the same table. The ramp has
-    # been reshaped three times; each time it was four hardcoded lists.
-    #
-    # Every leg continues from the previous leg's checkpoint, so lambda and the
-    # pull references stay continuous around the whole cycle, except where
-    # FE_LEG_FROM names another leg of the same cycle to start from. That is
-    # boundrev2, which branches from the end of holdfwd0: the reverse bound legs
-    # start from the forward handoff state, relaxed under their own end-state
-    # Hamiltonian, rather than from the strained rebound interface the reverse ramp
-    # leaves (fe_protocol.legs() has the measurement). The source is named by file,
-    # so a restart that skips the finished legs still branches from the right one.
-    # Switching stages write a pull-force xvg (-pf) and a dhdl xvg (-dhdl), the bound
-    # legs a dhdl xvg. Holds get neither option, since they carry rate 0 and
-    # delta-lambda 0 and so do no work, but mdrun -deffnm still writes their
-    # dH/dlambda to <hold>_<cycle>.xvg, which fe_xvgs keeps.
-    LEG_FAILED=0
-    prev=npt_c${cycle}
-    for li in "${!FE_LEGS[@]}"; do
-      leg="${FE_LEGS[$li]}"
-      mdp="${FE_LEG_MDP[$li]}"
-      out="${leg}_${cycle}"
-      src=$prev
-      [[ -n "${FE_LEG_FROM[$li]}" ]] && src="${FE_LEG_FROM[$li]}_${cycle}"
-      if [[ ! -f ${out}.gro ]]; then
-        # The checkpoint of $src is read only once $src has finished (its .gro), and
-        # the tpr is built anew, so a failed grompp leaves none for mdrun to run.
-        if [[ ! -f ${src}.gro || ! -f ${src}.tpr || ! -f ${src}.cpt ]]; then
-          echo "Cycle $cycle FAILED: leg $leg starts from $src, but ${src}.gro, ${src}.tpr or ${src}.cpt is missing."
-          LEG_FAILED=1; break
-        fi
-        rm -f ${out}.tpr
-        gmx grompp -r emin_solv.gro -f "$mdp" -c ${src}.tpr -t ${src}.cpt \
-                   -p topol.top -o ${out} -n index.ndx -maxwarn 10
-        xtra=()
-        [[ "${FE_LEG_PULL[$li]}" == "1" ]] && xtra+=(-pf ${out}_pullf.xvg)
-        [[ "${FE_LEG_DHDL[$li]}" == "1" ]] && xtra+=(-dhdl ${out}_dhdl.xvg)
-        # 180m is nine times the longest switching leg ever measured here
-        # (20.4 min), so it cannot cut a slow node short, but it does stop a hung
-        # mdrun from eating the whole 72 h wall clock in silence. Before this the
-        # FE legs carried no timeout at all.
-        run_leg_mdrun ${out} 180m "${xtra[@]}"
-      fi
-      if ! require_gro ${out}; then LEG_FAILED=1; break; fi
-      prev=${out}
-    done
-    if [[ $LEG_FAILED -eq 1 ]]; then
-      CYCLE_FAILED=1; release_cycle_lock; cycle=$((cycle+1)); continue
-    fi
-
-    # --- Work integration: one results_fe.d/<ID>_c<N>.gs row per completed cycle ---
-    # The row is FE_RESULT_NF = 43 fields: STRUCT_ID, cycle, the 40 works named by
-    # FE_WORK_FIELDS in that order, and RMSD_A (works in kJ/mol; groscore_fe.py
-    # combines them via the thermodynamic cycle. RMSD_A is the rebinding check, in
-    # Angstrom, see below.)
-    # Recompute whenever this cycle's result file is missing or still holds NaN --
-    # not merely when the cycle is new. Two cases the .done marker alone misses:
-    #   * a cycle finished by an earlier run has its values only in the legacy
-    #     results_fe.gs, so results_fe.d/ would stay empty for it;
-    #   * a cycle whose legs failed wrote NaNs and marked itself done, so the
-    #     values were never repaired after the legs were re-run.
-    # Integration is cheap (the .xvg.gz are kept), so this backfills in seconds.
-    RESFILE=../results_fe.d/${STRUCT_ID}_c${cycle}.gs
-    # A stored result counts as final only if it is a complete line of the CURRENT
-    # width whose every work value is numeric; anything else (missing, truncated by
-    # a failed integration, NaN from a leg that had not finished, or a narrower
-    # line from before the ramp was split) is recomputed.
-    #
-    # The range is 3 .. NF-1, i.e. DERIVED, and the width is required to be exactly
-    # FE_RESULT_NF. It used to be the literal 3..8 with NF>=9, which was correct for
-    # a 9-field row and quietly wrong the moment the row grew to 13: the last four
-    # works, the whole of rebinding stage A and the restraint-removal leg, fell
-    # outside the window. A cycle that lost them was still marked .done, still
-    # counted toward the requested total, and still let the structure archive --
-    # after which read_works drops the row for those very NaNs and the cycle is
-    # gone for good. Field NF is the rebinding RMSD, which is diagnostic only, so a
-    # cycle whose RMSD could not be computed is still a valid result.
-    complete_row() {
-      awk -v want="$FE_RESULT_NF" \
-        'NR==1 && NF==want {ok=1; for(i=3;i<=NF-1;i++) if($i=="NaN"||$i=="nan") ok=0}
-         END{exit !ok}' "$1"
-    }
-    NEEDS_RESULT=1
-    if [[ -f $RESFILE ]] && complete_row $RESFILE; then
-      NEEDS_RESULT=0
-      # A complete row whose .done was never written (a kill between the two, or a
-      # touch on a full disk) gets it here: nothing else writes it, and without it
-      # the structure could never be archived. groscore_fe.py submits such cycles.
-      if [[ ! -f results_fe_c${cycle}.done ]]; then
-        touch results_fe_c${cycle}.done \
-          && echo "Cycle $cycle: its row is complete; results_fe_c${cycle}.done written now."
+do_prep() {
+  local R=$1 RD=fe_r$1 li prev share nsteps nfr out
+  if [[ -f $RD/prep.done ]]; then
+    echo "Repeat $R: prepared already (fe_r$R/prep.done)."
+    return 0
+  fi
+  claim_task $RD/prep.lock "prep r$R" || return 1
+  protocol_ok "Repeat $R" || { release_task_lock; return 1; }
+  echo "=== FE repeat $R of $NUMREPEATS: equilibration and seeding ==="
+  if ! { eq_stage $RD/nvt_1 $MDP_DIR/nvt_1.mdp "" 60m \
+         && eq_stage $RD/nvt_2 $MDP_DIR/nvt_2.mdp $RD/nvt_1 60m \
+         && eq_stage $RD/nvt_3 $MDP_DIR/nvt_3.mdp $RD/nvt_2 60m \
+         && eq_stage $RD/nvt_4 $MDP_DIR/nvt_4.mdp $RD/nvt_3 60m \
+         && eq_stage $RD/nvt_5 $MDP_DIR/nvt_5.mdp $RD/nvt_4 60m -n index.ndx \
+         && eq_stage $RD/npt ./npt_eq_fe.mdp $RD/nvt_5 600m -n index.ndx \
+         && eq_stage $RD/seed_eq ./seed_eq_fe.mdp $RD/npt 120m -n index.ndx; }; then
+    echo "Repeat $R FAILED in its equilibration; a rerun goes on from the last finished stage."
+    release_task_lock; return 1
+  fi
+  prev=$RD/seed_eq
+  for li in "${!FE_LEGS[@]}"; do
+    [[ "${FE_LEG_KIND[$li]}" == stage ]] || continue
+    out=$RD/seed_${FE_LEGS[$li]}
+    share=$(seed_share $li)
+    nsteps=$(( share * FE_SEED_FRAMES ))
+    if [[ ! -f $out.gro ]]; then
+      sed -e "s/^nsteps .*/nsteps                   = $nsteps/" \
+          -e "s/^nstxout .*/nstxout                  = $share/" \
+          -e "s/^nstvout .*/nstvout                  = $share/" \
+          -e "s/^delta-lambda .*/delta-lambda             = $(awk -v n=$nsteps 'BEGIN{printf "%.12e", 1.0 / n}')/" \
+          ./${FE_LEG_SEED_MDP[$li]} > $out.mdp
+      grep -q '^tinit' $out.mdp || echo "tinit                    = 0" >> $out.mdp
+      if ! eq_stage $out $out.mdp $prev 600m -n index.ndx; then
+        echo "Repeat $R FAILED in the seeding pull of ${FE_LEGS[$li]}."
+        release_task_lock; return 1
       fi
     fi
-    if [[ $NEEDS_RESULT -eq 1 ]]; then
-      for w in $(fe_xvgs); do
-        [[ ! -f ${w}.xvg && -f ${w}.xvg.gz ]] && gunzip ${w}.xvg.gz
-      done
-      # Never let a failed integration (crash, missing module, empty output) turn
-      # a field into an empty string: that silently writes a short line which no
-      # NaN check would ever flag for repair. Fall back to NaN so the row keeps its
-      # FE_RESULT_NF fields and is retried on the next run.
-      # A failure also says why, on stderr, in the job log: the integrators name the
-      # broken line of a damaged record (integrate_dhdl.py, integrate.py), and their
-      # stderr used to go to /dev/null, so each NaN of bm_fe_amber_3a had to be
-      # explained by hand from the xvg. What they write while succeeding (the note on
-      # a leg that ends one record step short) stays out of the log as before.
-      integrate_or_nan() {
-        local out rc errf
-        errf=$(mktemp 2>/dev/null) || errf=""
-        out=$("$@" 2>"${errf:-/dev/null}")
-        rc=$?
-        if [[ $rc -ne 0 || -z "$out" ]]; then
-          echo "  ${2##*/} failed for cycle $cycle (exit $rc): ${*:3}" >&2
-          [[ -n "$errf" && -s "$errf" ]] && sed 's/^/    /' "$errf" >&2
-          out="NaN"
-        fi
-        [[ -n "$errf" ]] && rm -f "$errf"
-        printf '%s' "$out"
-      }
-      # Each stage is integrated at ITS OWN pull rate, read back from
-      # boresch_analytical.gs. integrate.py turns the time integral of the pull
-      # force into work by multiplying by the rate, so integrating stage B at
-      # stage A's rate would rescale it by 7. One constant used to cover the whole
-      # leg; with a split leg it cannot.
-      # integrate.py wants the magnitude (the direction is carried by
-      # groscore_fe.py's SIGN_PULL_FWD/REV), and printf rather than passing the
-      # field through keeps one output format whichever sign is stored.
-      rate_of() {
-        awk -v n="$1" '$1=="stage_rate_nm_ps" && $2==n {printf "%.10g", ($3<0?-$3:$3); exit}' \
-            boresch_analytical.gs
-      }
-      # The lambda span of a leg, read from the mdp it actually ran with.
-      # integrate_dhdl.py rebuilds the ramp from --direction alone, which assumes
-      # the leg spans the WHOLE of lambda: a stage crossing only 0 -> 0.3 would be
-      # integrated over 1.0 and come out 3.3x too large with nothing to show for
-      # it. --leg-ps goes with it because mdrun writes dhdl on multiples of nstdhdl
-      # and does not force a final row at nsteps, so a leg whose nsteps is not a
-      # multiple would otherwise have its ramp stretched onto the rows it did
-      # record. --last-ps, where that last row is (floor(nsteps/nstdhdl) records),
-      # lets integrate_dhdl.py refuse a record that lost its last row, which is the
-      # row a disk that fills at the end of a leg takes; it is left out for an mdp
-      # without nstdhdl.
-      # The values are attached with '=', and a lambda within 1e-9 of zero is
-      # snapped to it. Both guard the same failure, which cost test5 all 47 of
-      # its cycles.
-      #
-      # delta-lambda is written to the mdp with %.8e, so a stage that should land
-      # exactly on lambda = 0 lands on the rounding residue instead: bindrevA
-      # came out at -2.500000207e-11. Passed as a separate argv entry, argparse
-      # only accepts a leading-dash token as a NEGATIVE NUMBER if it matches
-      # ^-\d+$ or ^-\d*\.\d+$ -- an exponent does not match -- so it read
-      # "-2.500000207e-11" as an option name and died with "expected one
-      # argument". integrate_or_nan then wrote NaN, every row carried one, and
-      # read_works dropped all 47 cycles. The leg that ends at zero is the only
-      # one exposed, which is why it survived three previous runs.
-      lam_span() {
-        # The +0 on every assignment is load-bearing. gsub() turns a field into a
-        # plain STRING, losing the "numeric-looking input" status awk uses to
-        # decide comparison type, so z("1") would compare "1" against "1e-09"
-        # LEXICALLY, find it smaller, and snap init-lambda = 1 to 0. Forcing
-        # numeric at assignment keeps every later comparison arithmetic.
-        awk -F= '
-          function z(x) { return (x < 1e-9 && x > -1e-9) ? 0 : x }
-          /^ *init-lambda *=/  {gsub(/[ \t]/,"",$2); i=$2+0; have_i=1}
-          /^ *delta-lambda *=/ {gsub(/[ \t]/,"",$2); d=$2+0; have_d=1}
-          /^ *nsteps *=/       {gsub(/[ \t]/,"",$2); n=$2+0; have_n=1}
-          /^ *dt *=/           {gsub(/[ \t]/,"",$2); t=$2+0; have_t=1}
-          /^ *nstdhdl *=/      {gsub(/[ \t]/,"",$2); s=$2+0; have_s=1}
-          END { if (!have_i || !have_d || !have_n || !have_t) exit 1
-                printf "--lambda-start=%.10g --lambda-end=%.10g --leg-ps=%.10g",
-                       z(i), z(i + d*n), n*t
-                if (have_s && s > 0) printf " --last-ps=%.10g", int(n / s) * s * t }' "$1"
-      }
-      # What integrate.py checks a pull-force record against, from the mdp the leg
-      # ran with: --tend, the leg's length (nsteps * dt), and --last-ps, where its
-      # last row is (floor(nsteps / pull-nstfout) rows). mdrun writes pull output
-      # on multiples of pull-nstfout only, so --tend alone has to allow one output
-      # interval (bindfwdD ends at 2290 of 2291 ps), and a record that lost its last
-      # row, the one a disk that fills at the end of a leg takes, passed it.
-      # --last-ps is left out for an mdp without pull-nstfout.
-      pull_span() {
-        awk -F= '
-          { v = $2; sub(/;.*/, "", v); gsub(/[ \t]/, "", v) }
-          /^ *nsteps *=/          {n = v + 0; have_n = 1}
-          /^ *dt *=/              {t = v + 0; have_t = 1}
-          /^ *pull[-_]nstfout *=/ {s = v + 0; have_s = 1}
-          END { if (!have_n || !have_t || n <= 0 || t <= 0) exit 1
-                printf "--tend=%.10g", n * t
-                if (have_s && s > 0) printf " --last-ps=%.10g", int(n / s) * s * t }' "$1"
-      }
-      # The mdp a leg ran with, looked up by leg name.
-      mdp_of() {
-        local i
-        for i in "${!FE_LEGS[@]}"; do
-          [[ "${FE_LEGS[$i]}" == "$1" ]] && { printf '%s' "${FE_LEG_MDP[$i]}"; return; }
-        done
-      }
+    nfr=$(gmx check -f $out.trr 2>&1 | awk '$1 == "Coords" {print $2; exit}')
+    if [[ "$nfr" != "$((FE_SEED_FRAMES + 1))" ]]; then
+      echo "Repeat $R FAILED: $out.trr holds ${nfr:-no} frames, not $((FE_SEED_FRAMES + 1)); removed for a rerun."
+      rm -f $out.gro
+      release_task_lock; return 1
+    fi
+    prev=$out
+  done
+  touch $RD/prep.done
+  echo "Repeat $R prepared: NPT, and a seeding pull of $((FE_SEED_FRAMES + 1)) frames through each ramp stage."
+  release_task_lock
+}
 
-      # NOTHING IS GUESSED. Both the rate and the lambda span multiply the work, so
-      # a substituted value produces a wrong number that looks exactly like a right
-      # one: the old code could fall back to a single $PULL_RATE because there was
-      # one rate for the whole leg, and with stages that constant is right for none
-      # of them. A rate or span that cannot be read leaves its work at NaN, which
-      # the completeness gate then refuses, so the cycle is redone rather than
-      # silently believed.
-      declare -A W
-      for _rec in "${FE_WORKS[@]}"; do
-        IFS=: read -r _field _leg _chan _dir <<< "$_rec"
-        W[$_field]="NaN"
-        _f="${_leg}_${cycle}"
-        if [[ "$_chan" == "pull" ]]; then
-          _rate=$(rate_of "$_leg")
-          _span=$(pull_span "$(mdp_of "$_leg")")
-          if [[ -z "$_rate" ]]; then
-            echo "ERROR: no stage_rate_nm_ps for $_leg in boresch_analytical.gs;" >&2
-            echo "       $_field of cycle $cycle stays NaN rather than being" >&2
-            echo "       integrated at a guessed rate." >&2
-          elif [[ -z "$_span" ]]; then
-            echo "ERROR: could not read nsteps and dt for $_leg; $_field of cycle" >&2
-            echo "       $cycle stays NaN rather than being integrated unchecked." >&2
-          elif [[ -f ${_f}_pullf.xvg ]]; then
-            # Each interface reference follows its own chord of the pull path, so
-            # the coordinates no longer share one rate and the summed force has to
-            # be weighted before it becomes work. make_boresch.py writes one
-            # weights file per leg. A structure set up before that change has no
-            # such file and integrates unweighted, which is exactly what it ran.
-            _wf=pull_weights_${_leg}.gs
-            if [[ -f $_wf ]]; then
-              W[$_field]=$(integrate_or_nan python3 ../../utils/integrate.py \
-                           -f ${_f}_pullf.xvg -nr $NUMPERTRES -r $_rate -R $_wf $_span)
-            else
-              W[$_field]=$(integrate_or_nan python3 ../../utils/integrate.py \
-                           -f ${_f}_pullf.xvg -nr $NUMPERTRES -r $_rate $_span)
-            fi
-          fi
-        else
-          _span=$(lam_span "$(mdp_of "$_leg")")
-          if [[ -z "$_span" ]]; then
-            echo "ERROR: could not read the lambda span for $_leg; $_field of cycle" >&2
-            echo "       $cycle stays NaN rather than being integrated over 0 -> 1." >&2
-          elif [[ -f ${_f}_dhdl.xvg ]]; then
-            W[$_field]=$(integrate_or_nan python3 ../../utils/integrate_dhdl.py \
-                         -f ${_f}_dhdl.xvg --direction $_dir $_span)
-          fi
-        fi
-      done
+# Wait for repeat R's preparation, as a task waits for the setup: while another task
+# holds fe_r<R>/prep.lock it is still running; once nobody does and there is no
+# prep.done, it failed, and there is nothing to run.
+wait_prep() {
+  local R=$1 RD=fe_r$1 waited=0
+  local WAIT_MAX=${GROSCORE_SETUP_WAIT:-21600} WAIT_INT=${GROSCORE_SETUP_POLL:-30}
+  # The repeat's directory must exist for take_lock to answer: without it the lock
+  # cannot be made, and a preparation that never started (or was killed before
+  # its first stage) would read as one still running, held for the whole wait.
+  mkdir -p "$RD"
+  while [[ ! -f $RD/prep.done ]]; do
+    if take_lock $RD/prep.lock; then
+      rm -rf $RD/prep.lock
+      [[ -f $RD/prep.done ]] && return 0
+      echo "Repeat $R is not prepared (no fe_r$R/prep.done, and no task prepares it): its"
+      echo "  preparation failed or was never run. Resubmit with --restart."
+      return 1
+    fi
+    if [[ $waited -ge $WAIT_MAX ]]; then
+      echo "Timed out after ${waited}s waiting for the preparation of repeat $R."
+      return 1
+    fi
+    [[ $waited -eq 0 ]] && echo "Waiting for the preparation of repeat $R ($LOCK_OWNER) ..."
+    sleep $WAIT_INT &
+    wait $!
+    waited=$((waited+WAIT_INT))
+  done
+  return 0
+}
 
-      # Rebinding sanity check: backbone RMSD (Angstrom) between the bound state
-      # this cycle was equilibrated in (npt_c$cycle) and the end of the reverse
-      # ramp (LAST_STAGE, bindrevA_$cycle). A large value means the partners did
-      # not return to the original pose. Since v1.5 no leg starts from that state
-      # (boundrev2 branches from holdfwd0), so it marks a dissipative reverse ramp,
-      # not a cycle that failed to close. Always computed, never fatal:
-      # groscore_fe.py flags it (see --rmsd-warn).
-      RMSD="NaN"
-      LAST_STAGE=""
-      for _i in "${!FE_LEGS[@]}"; do
-        [[ "${FE_LEG_PULL[$_i]}" == "1" ]] && LAST_STAGE="${FE_LEGS[$_i]}"
-      done
-      if [[ -f npt_c${cycle}.gro && -f ${LAST_STAGE}_${cycle}.gro ]]; then
-        # A NaN comes with rebound_rmsd.py's reason, printed by integrate_or_nan.
-        RMSD=$(integrate_or_nan python3 ../../utils/rebound_rmsd.py \
-                 --ref npt_c${cycle}.gro --query ${LAST_STAGE}_${cycle}.gro \
-                 -s emin_solv.tpr -n index.ndx --tag c${cycle})
-        if [[ "$RMSD" == NaN ]]; then
-          echo "Cycle $cycle rebound backbone RMSD: NaN (not measured, see the rebound_rmsd lines above)"
-        else
-          echo "Cycle $cycle rebound backbone RMSD: $RMSD A"
-        fi
+ladder_done() {
+  local LD=$1 ns=$2 k
+  for ((k = 0; k < ns; k++)); do
+    [[ -f $LD/$(printf 's%02d' $k)/hremd.gro ]] || return 1
+  done
+  return 0
+}
 
-        # The backbone RMSD says the partners are in roughly the right place. It
-        # says nothing about whether the CONTACTS re-formed or the interface side
-        # chains re-packed, which is what the interface restraints exist to hold
-        # and therefore what capping the restraint list per contact could damage.
-        # Measured so that a reduction can be tested rather than argued.
-        #
-        # Written to its own file, NOT appended to the result row: read_works
-        # decodes the number of bound sub-legs and ramp stages from the row width
-        # (groscore_fe.py _layout), and two extra fields would match no layout and
-        # silently reject every row.
-        if [[ -f interface_contacts.gs ]]; then
-          mkdir -p ../results_qc.d
-          IQC=$(python3 ../../utils/interface_qc.py -c interface_contacts.gs \
-                  --ref npt_c${cycle}.gro --query ${LAST_STAGE}_${cycle}.gro 2>/dev/null)
-          if [[ -n "$IQC" ]]; then
-            echo "$STRUCT_ID $cycle $IQC" > ../results_qc.d/${STRUCT_ID}_c${cycle}.gs
-            echo "Cycle $cycle interface: $IQC"
-          fi
-        fi
+# One leg of repeat R. AN UNFINISHED LADDER IS NEVER CONTINUED, as no leg anywhere
+# in this file is: an attempt that did not write every state's hremd.gro is removed
+# and run again from step 0 (GROSCORE_LEG_RETRIES attempts, default 2), so nothing
+# appends to output a dead run left behind.
+#
+# Where each state starts. bound: every state from the repeat's NPT, with new
+# velocities (the template generates them). A ramp stage: state k from the frame of
+# its stage's seeding pull nearest its lambda, x and v.
+do_leg() {
+  local LEG=$1 R=$2 RD=fe_r$2 LD=fe_r$2/$1 li lams ns k sd mdp tries i ok t f res
+  local equil prod kind share span=()
+  if [[ -f $RD/$LEG.done ]]; then
+    echo "Repeat $R leg $LEG: done already (fe_r$R/$LEG.done)."
+    return 0
+  fi
+  wait_prep $R || return 1
+  claim_task $RD/$LEG.lock "leg $LEG r$R" || return 1
+  protocol_ok "Repeat $R leg $LEG" || { release_task_lock; return 1; }
+  li=$(leg_index $LEG)
+  kind=${FE_LEG_KIND[$li]}
+  mdp=${FE_LEG_MDP[$li]}
+  equil=$FE_LEG_EQUIL_PS
+  prod=$FE_LEG_PROD_PS
+  lams=($(ladder $LEG))
+  ns=${#lams[@]}
+  if [[ $ns -lt 2 ]]; then
+    echo "Repeat $R leg $LEG FAILED: lambda_schedule.gs gives it $ns states."
+    release_task_lock; return 1
+  fi
+  echo "=== FE repeat $R leg $LEG: $ns lambda states, ${equil} + ${prod} ps each ==="
+  echo "  lambdas: ${lams[*]}"
+  [[ "$kind" == stage ]] && share=$(seed_share $li)
+  tries=${GROSCORE_LEG_RETRIES:-2}
+  i=1
+  while ! ladder_done $LD $ns; do
+    if [[ $i -gt $tries ]]; then
+      echo "Repeat $R leg $LEG FAILED: no complete ladder after $tries attempt(s) (see the"
+      echo "  hremd.log of its states in $LD/)."
+      release_task_lock; return 1
+    fi
+    [[ $i -gt 1 ]] && echo "  leg $LEG r$R did not finish (attempt $((i-1)) of $tries); running it again from step 0."
+    rm -rf $LD
+    ok=1
+    for ((k = 0; k < ns; k++)); do
+      sd=$LD/$(printf 's%02d' $k)
+      mkdir -p $sd
+      sed -e "s/^init-lambda-state .*/init-lambda-state        = $k/" ./$mdp > $sd/hremd.mdp
+      if [[ "$kind" == stage ]]; then
+        f=$(awk -v l="${lams[$k]}" -v n="$FE_SEED_FRAMES" 'BEGIN{printf "%d", l * n + 0.5}')
+        t=$(awk -v f=$f -v s=$share -v d=$DT 'BEGIN{printf "%.4f", f * s * d}')
+        grompp_logged $sd/grompp.log -f $sd/hremd.mdp -c $RD/seed_$LEG.gro -t $RD/seed_$LEG.trr \
+            -time $t -r emin_solv.gro -p topol.top -n index.ndx -o $sd/hremd.tpr \
+            -po $sd/mdout.mdp -maxwarn 10
       else
-        echo "Cycle $cycle rebound backbone RMSD: NaN (not measured: npt_c${cycle}.gro or" \
-             "${LAST_STAGE}_${cycle}.gro is missing)"
+        grompp_logged $sd/grompp.log -f $sd/hremd.mdp -c $RD/npt.gro -t $RD/npt.cpt \
+            -r emin_solv.gro -p topol.top -n index.ndx -o $sd/hremd.tpr -po $sd/mdout.mdp \
+            -maxwarn 10
       fi
-      # One file per cycle rather than appending to a shared results_fe.gs: with
-      # cycles running as parallel array tasks, many writers would race on the
-      # same file. groscore_fe.py merges results_fe.d/ with any legacy file.
-      mkdir -p ../results_fe.d
-      # The row is FE_RESULT_NF = 43 fields: STRUCT_ID, cycle, the 40 works of
-      # FE_WORK_FIELDS (two bound sub-legs and nine ramp stages per direction, a
-      # pull and a dhdl work per stage) and RMSD_A. The stages are stored
-      # SEPARATELY on purpose: summing them recovers the unstaged work exactly, so
-      # nothing is lost, but separate storage also allows the staged estimate that
-      # the intermediate holds exist to make possible. groscore_fe.py does both.
-      _row="$STRUCT_ID $cycle"
-      for _f in "${FE_WORK_FIELDS[@]}"; do _row="$_row ${W[$_f]}"; done
-      echo "$_row $RMSD" > $RESFILE
-      # The gate below trusts FE_RESULT_NF to be the width this line has. Assert
-      # it here rather than discovering the mismatch as silently-dropped cycles.
-      _nf=$(awk 'NR==1{print NF}' $RESFILE)
-      if [[ "$_nf" != "$FE_RESULT_NF" ]]; then
-        echo "ERROR: result row has $_nf fields, FE_RESULT_NF says $FE_RESULT_NF." >&2
-        echo "       Refusing to mark cycle $cycle done on a row the gate cannot check." >&2
-        CYCLE_FAILED=1
-      fi
-      gzip -f $(fe_xvgs | sed 's/$/.xvg/') 2>/dev/null
-      # Written last and ONLY for a complete cycle, so .done really does mean
-      # "fully finished" -- the archive check below counts these, and a structure
-      # that tarred itself up on the strength of half-finished cycles would be
-      # unrecoverable. A cycle whose legs died partway writes its NaN row (so the
-      # next run repairs it rather than re-simulating from scratch) but no marker,
-      # and reports failure so the runner shows it instead of logging "done".
-      if complete_row $RESFILE; then
-        touch results_fe_c${cycle}.done
+      case $? in
+        0) ;;
+        2) rm -rf $LD; release_task_lock; return 1 ;;
+        *) echo "  grompp of state $k failed ($sd/grompp.log)."; ok=0; break ;;
+      esac
+      [[ -f $sd/hremd.tpr ]] || { echo "  grompp of state $k wrote no tpr."; ok=0; break; }
+    done
+    if [[ $ok -eq 1 ]]; then
+      local dirs=() ntomp cpus launch=($MPIRUN) srun_c=()
+      for ((k = 0; k < ns; k++)); do dirs+=($LD/$(printf 's%02d' $k)); done
+      ntomp=$(hremd_ntomp $ns)
+      [[ "$(basename "${launch[0]}")" == srun ]] && srun_c=(env SRUN_CPUS_PER_TASK=$ntomp)
+      if [[ -n "${GROSCORE_HREMD_NTOMP:-}" ]]; then
+        echo "  OpenMP: $ntomp thread(s) per rank (GROSCORE_HREMD_NTOMP)."
       else
-        echo "Cycle $cycle FAILED: not every work is numeric, no .done written:"
-        echo "  $(cat $RESFILE)"
-        echo "  Why is above ('... failed for cycle $cycle'). A damaged xvg stays damaged:"
-        echo "  every rerun integrates it again. Move aside that leg's files and those of"
-        echo "  every leg that goes on from it (each leg starts from the one before it;"
-        echo "  boundrev2, holdbrev1 and boundrev1 from holdfwd0), or the whole cycle,"
-        echo "  then resubmit to run them again."
-        CYCLE_FAILED=1
+        cpus=$(leg_cpus | awk '{for (i = 1; i <= NF; i++) s += $i} END {print s + 0}')
+        echo "  OpenMP: $ntomp thread(s) per rank, $((ns * ntomp)) for $ns rank(s) of the $cpus CPU thread(s) $(leg_cpus_source)$( [[ $((ns * ntomp)) -gt $cpus ]] && echo "; more ranks than threads, so the CPU is oversubscribed")."
+      fi
+      echo "  $MPIRUN -n $ns $GMX_MPI mdrun -multidir <$ns states> -replex $REPLEX_STEPS -ntomp $ntomp $HREMD_GPUOPT ${MDRUN_EXTRA[*]}"
+      run_bg timeout -k 300 -s TERM "${GROSCORE_HREMD_TIMEOUT:-72h}" \
+          "${srun_c[@]}" $MPIRUN -n $ns $GMX_MPI mdrun -multidir "${dirs[@]}" -s hremd.tpr -deffnm hremd \
+          -dhdl dhdl.xvg -replex $REPLEX_STEPS -ntomp $ntomp $HREMD_GPUOPT "${MDRUN_EXTRA[@]}" \
+          > $LD/mdrun.out 2>&1
+      tail -n 5 $LD/mdrun.out | sed 's/^/    /'
+      # The 0.49-box check of the pull code (make_boresch.py PART 4c, far end): name
+      # it, since a retry from step 0 is no remedy for a box that is too small.
+      if grep -qh "is larger than 0.49 times the box size" $LD/mdrun.out $LD/s*/hremd.log 2>/dev/null; then
+        echo "  leg $LEG r$R stopped on the GROMACS pull check: a pull pair grew beyond 0.49 x the"
+        echo "  box (see make_boresch's 'largest spring reference' line and boxpad_used.gs)."
       fi
     fi
-
-    release_cycle_lock
-    cycle=$((cycle+1))
+    i=$((i+1))
   done
 
-  # Report a partial cycle as a failure. Deferred to the end of the loop so that
-  # legacy sequential mode still attempts every cycle rather than stopping at the
-  # first bad one; in --cycle mode there is only one, so it is immediate.
-  if [[ $CYCLE_FAILED -eq 1 ]]; then
-    echo "At least one cycle finished without a complete result."
+  [[ "$kind" == stage ]] && span=(--span ${FE_LEG_LAM_FROM[$li]} ${FE_LEG_LAM_TO[$li]})
+  mkdir -p ../results_fe.d
+  res=../results_fe.d/${STRUCT_ID}_r${R}_${LEG}.gs
+  if ! python3 ../../utils/fe_analysis.py --dir $LD --leg $LEG -T $REF_T --equil-ps $equil \
+          --prod-ps $prod --id $STRUCT_ID --repeat $R --lambdas "${lams[@]}" "${span[@]}" \
+          --out $res; then
+    echo "Repeat $R leg $LEG FAILED: the ladder ran but fe_analysis.py could not estimate it"
+    echo "  (reason above); no .done written. Its states are kept in $LD/."
+    release_task_lock; return 1
   fi
+  for ((k = 0; k < ns; k++)); do
+    gzip -f $LD/$(printf 's%02d' $k)/dhdl.xvg 2>/dev/null
+  done
+  touch $RD/$LEG.done
+  release_task_lock
+}
 
-  # The task that finished the last cycle archives the structure (archive_structure:
-  # every cycle 1..NUMCYCLES done, one task elected by .archive.lock). A complete
-  # structure this task does not archive says why: another task archives it, or one
-  # died doing so and left its marker, which stops every later attempt.
+FAILED=0
+if [[ "$MODE" == "prep" ]]; then
+  do_prep $REPEAT_ARG || FAILED=1
+elif [[ "$MODE" == "leg" ]]; then
+  do_leg $LEG_ARG $REPEAT_ARG || FAILED=1
+else
+  for ((R = 1; R <= NUMREPEATS; R++)); do
+    do_prep $R || { FAILED=1; continue; }
+    for _leg in "${FE_LEGS[@]}"; do
+      do_leg $_leg $R || FAILED=1
+    done
+  done
+fi
+if [[ $FAILED -eq 1 ]]; then
+  echo "At least one task of $STRUCT_ID finished without its result."
+elif [[ "$MODE" != "prep" ]]; then
   archive_structure
   if [[ $? -eq 2 && "$ARCHIVE_WHY" == "another task"* ]]; then
     echo "Not archived by this task: $ARCHIVE_WHY."
   fi
+fi
 else
   echo $STRUCT_ID "BROKEN" >> ../results_0.gs
 fi
-
-# Propagate a partial cycle to the exit status. Without this a cycle whose second
-# half died still exited 0, the runner logged it "done", and the only symptom was
-# Ncycles quietly lagging the done count.
-exit ${CYCLE_FAILED:-0}
+exit ${FAILED:-0}

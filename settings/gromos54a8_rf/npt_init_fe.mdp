@@ -1,10 +1,8 @@
-; npt_init_fe.mdp - 20 ns NPT equilibration of one probe replica, in the small
-; probe box; the setup runs N_PROBES = 5 of them, once per structure rather than
-; once per cycle. make_boresch.py discards the first 10 ns of each
-; (PROBE_SKIP_FRAC), which also absorbs the C-rescale box relaxation off the NVT
-; ladder, and takes the backbone RMSF behind the Boresch anchor choice and the
-; restraint references from the rest, sampled every 10 ps. measure_box.py sizes
-; the production box from every frame.
+; npt_init_fe.mdp - 20 ns NPT of one probe replica, in the small probe box; the
+; setup runs N_PROBES = 5 of them. make_boresch.py discards the first 10 ns of
+; each and takes the anchor rigidity, the restraint references and the bound
+; ladder from the rest, sampled every 10 ps; measure_box.py sizes the production
+; box from every frame.
 ;
 ; nsteps 5000000 * dt 0.004 = 20000 ps.
 

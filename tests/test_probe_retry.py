@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The probe replicas get the same retry as the cycle legs, and can.
+"""The probe replicas get the same retry as a repeat's legs, and can.
 
 20 of the 22 PROBE_FAILs on the first HADDOCK FE pass (2026-09-09) were one probe
 replica of five dying mid-run to the same blow-up that the cycle legs survive
@@ -37,22 +37,22 @@ d = line_of(r"^run_leg_mdrun\(\) \{$")
 check("run_leg_mdrun is defined at column 0 (top level)", d is not None)
 check("and only once", src.count("run_leg_mdrun() {") == 1, str(src.count("run_leg_mdrun() {")))
 stage0 = line_of(r"# Stage 0: Prepare system")
-cyc = line_of(r'^if \[\[ "\$MODE" == "cycle" \]\]; then$')
+cyc = line_of(r'^# ===== REPEAT PHASE')
 check("defined before Stage 0 begins", d is not None and stage0 is not None and d < stage0, "%s vs %s" % (d, stage0))
-check("defined before the cycle section begins", d is not None and cyc is not None and d < cyc, "%s vs %s" % (d, cyc))
+check("defined before the repeat phase begins", d is not None and cyc is not None and d < cyc, "%s vs %s" % (d, cyc))
 
 print("\n[2] the probe replicas use it")
 u = line_of(r"^\s+run_leg_mdrun \$\{pout\} ")
 check("every probe stage is run through run_leg_mdrun", u is not None
       and "for pstage in nvt_1 nvt_2 nvt_3 nvt_4 nvt_5 npt; do" in src)
-check("npt_probe with the same 600 min ceiling as npt_c", u is not None and "600m" in lines[u - 1]
-      and "eq_stage npt_c${cycle} ./npt_c_fe.mdp nvt_5_c${cycle} 600m" in src)
+check("npt_probe with the same 600 min ceiling as a repeat's NPT", u is not None and "600m" in lines[u - 1]
+      and "eq_stage $RD/npt ./npt_eq_fe.mdp $RD/nvt_5 600m -n index.ndx" in src)
 check("no bare 'gmx mdrun' of a probe or cycle NVT/NPT stage remains",
-      re.search(r"gmx mdrun[^\n]*-deffnm (npt_probe|nvt_\S*probe|nvt_\S*_c)", src) is None)
+      re.search(r"gmx mdrun[^\n]*-deffnm (npt_probe|nvt_\S*probe|\$RD/)", src) is None)
 check("the PROBE_FAIL path still exists for a replica that fails twice",
       'echo $STRUCT_ID "PROBE_FAIL" >> ../results_0.gs' in src)
-check("the cycle legs still use it too", src.count("run_leg_mdrun ${out} 180m") == 1
-      and src.count("run_leg_mdrun $out $tmo") == 1)
+check("a repeat's equilibration stages use it too",
+      src.count('run_leg_mdrun $out $tmo "${MDRUN_EXTRA[@]}"') == 1)
 
 print("\n[3] the file still parses")
 r = subprocess.run(["bash", "-n", JOB], capture_output=True, text=True)

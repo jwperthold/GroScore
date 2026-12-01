@@ -186,3 +186,163 @@ def bar_bootstrap(fwd, rev, rt, idx, require_overlap=True):
                 + ((B >= amin) & (B <= amax)).sum(1))
         out = np.where(n_in == 0, np.nan, out)
     return out
+
+
+# ============================================================================
+# EQUILIBRIUM ESTIMATORS, for the lambda-state ladders of GroScore-FE (fe-2.0).
+#
+# Every sample here comes from a state at equilibrium, so the inputs are reduced
+# potentials rather than works: u_kn[k, n] is the energy of sample n in state k, in
+# kT, and any constant added to one sample's column (the same for every k) changes
+# nothing, which is why the energy DIFFERENCES GROMACS writes to dhdl.xvg can be
+# used as they are. Samples are ordered by the state they were drawn in: the first
+# N_k[0] from state 0, then N_k[1] from state 1, and so on.
+#
+# Numpy and scipy only, like the rest of this module. tests/test_mbar.py checks
+# mbar(), bar_pair() and statistical_inefficiency() against pymbar 4.
+# ============================================================================
+
+
+def statistical_inefficiency(x, mintime=3, fast=True):
+    """g = 1 + 2 tau of a time series (pymbar's estimator): the number of
+    consecutive samples that carry one independent one. Summed up to the first
+    non-positive autocorrelation after `mintime` lags; with `fast` the lag step
+    grows by one each time, as in pymbar, which is exact enough for subsampling and
+    keeps a 10^4-sample series to a few hundred dot products. 1.0 for a constant or
+    too short a series."""
+    a = np.asarray(x, dtype=float).ravel()
+    n = a.size
+    if n < 2:
+        return 1.0
+    d = a - a.mean()
+    s2 = float(np.dot(d, d)) / n
+    if s2 <= 0.0 or not np.isfinite(s2):
+        return 1.0
+    g, t, inc = 1.0, 1, 1
+    while t < n - 1:
+        c = float(np.dot(d[:n - t], d[t:])) / ((n - t) * s2)
+        if c <= 0.0 and t > mintime:
+            break
+        g += 2.0 * c * (1.0 - float(t) / n) * inc
+        t += inc
+        if fast:
+            inc += 1
+    return max(1.0, g)
+
+
+def subsample(n, g):
+    """Indices of a series of length n kept at stride g (rounded up, at least 1),
+    counted back from the END, so the last, best-equilibrated sample is always kept."""
+    stride = max(1, int(np.ceil(g - 1e-9)))
+    return np.arange(n - 1, -1, -stride)[::-1]
+
+
+def _mbar_log_denom(f, u_kn, logN):
+    return logsumexp(f[:, None] - u_kn + logN[:, None], axis=0)
+
+
+def mbar(u_kn, N_k, tol=1e-9, max_newton=200):
+    """MBAR (Shirts & Chodera 2008). Returns (f_k, dF_kk, W_nk, O_kk) or raises
+    ValueError on unusable input.
+
+      f_k    dimensionless free energies, kT, f_0 = 0
+      dF_kk  asymptotic standard error of f_j - f_i, kT
+      W_nk   the MBAR weight of sample n in state k (each column sums to 1)
+      O_kk   the overlap matrix, O_ij = N_j sum_n W_ni W_nj (rows sum to 1)
+
+    Solved as pymbar does it: a few self-consistent iterations to get close, then
+    Newton-Raphson on the convex MBAR objective with f_0 held at 0. The covariance
+    is pymbar's 'svd-ew' form, Theta = V S (I - S V' N V S)^+ S V'."""
+    u = np.asarray(u_kn, dtype=float)
+    N_k = np.asarray(N_k, dtype=float)
+    K, N = u.shape
+    if N_k.size != K or int(round(N_k.sum())) != N:
+        raise ValueError("u_kn is %dx%d but N_k sums to %g over %d states"
+                         % (K, N, N_k.sum(), N_k.size))
+    if not np.isfinite(u).all():
+        raise ValueError("u_kn holds non-finite energies")
+    if (N_k <= 0).any():
+        raise ValueError("every state needs samples")
+    logN = np.log(N_k)
+
+    # Start from the exponential average of each state's samples into the next,
+    # chained: close enough for Newton to converge in a handful of steps.
+    f = np.zeros(K)
+    off = np.concatenate([[0], np.cumsum(N_k.astype(int))])
+    for k in range(1, K):
+        s = slice(off[k - 1], off[k])
+        f[k] = f[k - 1] - (logsumexp(-(u[k, s] - u[k - 1, s])) - np.log(N_k[k - 1]))
+    for _ in range(20):
+        ld = _mbar_log_denom(f, u, logN)
+        f = -logsumexp(-u - ld[None, :], axis=1)
+        f -= f[0]
+
+    def objective(fr):
+        ff = np.concatenate([[0.0], fr])
+        ld = _mbar_log_denom(ff, u, logN)
+        return ld.sum() - (N_k * ff).sum(), ff, ld
+
+    obj, ff, ld = objective(f[1:])
+    for _ in range(max_newton):
+        W = np.exp(ff[:, None] - u - ld[None, :])          # (K, N), rows sum to 1
+        grad = N_k * W.sum(1) - N_k
+        NW = N_k[:, None] * W
+        H = -NW @ NW.T + np.diag(N_k * W.sum(1))
+        g, Hr = grad[1:], H[1:, 1:]
+        if np.max(np.abs(g)) < tol * max(1.0, N_k.max()):
+            break
+        try:
+            step = -np.linalg.solve(Hr, g)
+        except np.linalg.LinAlgError:
+            step = -np.linalg.lstsq(Hr, g, rcond=None)[0]
+        # Backtracking: the objective is convex, so a halved step always ends up
+        # lower once it is small enough.
+        t = 1.0
+        while t > 1e-8:
+            o2, ff2, ld2 = objective(ff[1:] + t * step)
+            if o2 <= obj + 1e-12 * abs(obj):
+                break
+            t *= 0.5
+        if t <= 1e-8:
+            break
+        obj, ff, ld = o2, ff2, ld2
+    f = ff
+    Wn = np.exp(f[None, :] - u.T - ld[:, None])             # (N, K)
+    Wn /= Wn.sum(0, keepdims=True)
+
+    U, S, Vt = np.linalg.svd(Wn, full_matrices=False)
+    V = Vt.T
+    Sg = np.diag(S)
+    A = np.eye(K) - Sg @ V.T @ np.diag(N_k) @ V @ Sg
+    Theta = V @ Sg @ np.linalg.pinv(A, rcond=1e-10) @ Sg @ V.T
+    d = np.diag(Theta)
+    var = d[:, None] + d[None, :] - 2.0 * Theta
+    dF = np.sqrt(np.clip(var, 0.0, None))
+    O = N_k[None, :] * (Wn.T @ Wn)
+    return f, dF, Wn, O
+
+
+def bar_pair(w_f, w_r):
+    """BAR between two states from forward and reverse energy differences, in kT.
+
+    w_f = u_j - u_i on samples of state i, w_r = u_i - u_j on samples of state j
+    (each in its own sign, as everywhere in this module). The two sets need not be
+    the same size. Returns (dF, sd) with Bennett's asymptotic variance, pymbar's
+    'BAR' uncertainty; (nan, nan) when the root is not bracketed or the input is
+    unusable."""
+    wf = np.asarray(w_f, dtype=float).ravel()
+    wr = np.asarray(w_r, dtype=float).ravel()
+    if wf.size == 0 or wr.size == 0 or not (np.isfinite(wf).all() and np.isfinite(wr).all()):
+        return float("nan"), float("nan")
+    dF = float(_bar_rows_kt(wf[None, :], wr[None, :])[0])
+    if not np.isfinite(dF):
+        return float("nan"), float("nan")
+    nF, nR = float(wf.size), float(wr.size)
+    M = np.log(nF / nR)
+    lfF = -np.logaddexp(0.0, M + wf - dF)
+    lfR = -np.logaddexp(0.0, -(M - wr - dF))
+    # <f^2>/<f>^2 from logs, so a wide distribution cannot overflow.
+    rF = np.exp(logsumexp(2 * lfF) - np.log(nF) - 2 * (logsumexp(lfF) - np.log(nF)))
+    rR = np.exp(logsumexp(2 * lfR) - np.log(nR) - 2 * (logsumexp(lfR) - np.log(nR)))
+    var = rF / nF + rR / nR - (nF + nR) / (nF * nR)
+    return dF, float(np.sqrt(max(var, 0.0)))

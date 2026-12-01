@@ -1,68 +1,50 @@
 #!/usr/bin/env python3
 #
-# make_boresch.py - Generate the pull configuration for the free-energy
-# (groscore_fe) protocol.
+# make_boresch.py - Generate the restraints, the lambda ladders and the analytical
+# term of the free-energy (groscore_fe) protocol, fe-2.0.
 #
-# This is the FE-variant counterpart of make_disres_en.py. It writes a single,
-# self-contained COM-pull block into each leg .mdp so that all restraint
-# generation lives in one place with consistent pull-group numbering.
+# It writes a self-contained COM-pull block (groups and coordinates) into each
+# restraint-carrying .mdp of the structure, so that all restraint generation lives
+# in one place with consistent pull-group numbering. The restraints are fe-1.5's,
+# coordinate for coordinate; fe-2.0 samples them at discrete lambda states instead
+# of switching through them (fe_protocol.py, THE CYCLE IS fe-1.5's):
 #
-# Two leg families are produced, and the elastic network once more on its own.
-# WHICH legs carry which family is fe_protocol.legs()'s "block" key, never the leg
-# name and never the leg kind; see the leg loop in PART 6.
+#   bound      (hremd_bound.mdp; leg 'bound')
+#     - the interface springs, atom-atom umbrella restraints on the contact pairs
+#       of PART 4b at their ensemble-mean references, k = 0 -> kB = k_inter
+#       (sum_k split over the pairs), driven by restraint-lambdas.
+#     - the elastic network, k = kB = enk, the same at every lambda.
+#     - no Boresch restraint.
 #
-#   1. Unbinding / rebinding leg  (bind_fe / bindrev_fe, and the ramp holds
-#      between them; block "unbind")
-#      - Interface atom-atom umbrella restraints: behave exactly as in the
-#        current engine (reference moves outward at pull-rate -> mechanical
-#        separation work in pullf.xvg), with the ONLY addition being kB = 0 so
-#        they fade out toward the unbound state (dhdl contribution).
-#      - Boresch restraints (6 coords built on backbone-COM triad groups):
-#        the distance r mirrors the interface restraints (same outward rate),
-#        k switched 0 -> K_r; the two angles and three dihedrals have fixed
-#        references (rate 0), k switched 0 -> K_ang. Orientation is handed over
-#        to the Boresch frame as lambda -> 1.
-#      - Elastic network: unchanged, fixed force constant (no lambda dependence).
+#   stage X    (hremd_unbind<X>.mdp and seed_unbind<X>.mdp; leg 'unbind<X>', one
+#              per ramp stage of fe_protocol.RAMP, u_from -> u_to)
+#     - the interface springs fading, k = (1 - lambda) k_inter, each reference on
+#       its chord of the rigid-translation arc |r_i + u n| across the stage
+#       (interface_chord): init at u_from, pull-coordN-initB at u_to.
+#     - the Boresch distance at ref_r + u, init ref_r + u_from, initB ref_r + u_to,
+#       k = lambda K_r; the two angles and three dihedrals at their references,
+#       k = lambda K_ang. lambda = u / PULL_DIST throughout.
+#     - the elastic network, unchanged.
+#     Within the stage, restraint-lambdas runs the stage's own 0 -> 1, and k, kB,
+#     init and initB are the stage's two ends, so a state at local lambda l is the
+#     ramp's Hamiltonian at u = u_from + l (u_to - u_from), exactly.
+#     seed_eq_fe.mdp carries stage A's block (it runs at its lambda = 0).
 #
-#   1b. Hold leg at the far end  (nptrev_fe): the six Boresch coordinates AND the
-#      elastic network, at zero rate, without the interface coordinates. Those are
-#      inert there (kB = 0 at lambda = 1) but GROMACS still enforces its
-#      0.49 * box distance check on them, which killed 8 of 14 holds. The network
-#      is not inert: it is part of the lambda = 1 Hamiltonian of the stages on
-#      either side, and v1.3 dropped it together with the springs, so it switched
-#      back on unrecorded at the start of bindrevI with a median 153 kJ/mol of
-#      strain (39 structures of the second HADDOCK pass, per-structure medians up
-#      to 918). See the note at the far-end strip for the detail.
+#   en         (npt_eq_fe.mdp, the NPT every repeat starts with): the elastic
+#     network only, or pull = no for a structure without one.
 #
-#   2. Bound-state restraint leg  (boundfwd / boundrev, AND the holds inside the
-#      bound lambda schedule, holdbfwd* / holdbrev*; block "bound")
-#      - Interface restraints introduced 0 -> full in the bound state, NO
-#        pulling (rate 0). Pure dhdl. Gives the free energy of introducing the
-#        restraints in the bound ensemble. No Boresch here.
-#      - Elastic network: the same coordinates as family 1.
-#      The holds carry this block because they sit at lambda 0.25 of THIS
-#      schedule. v1.3 picked blocks by kind and gave them the unbind block
-#      (springs at 0.75 k_inter instead of 0.25, plus the Boresch at 25%), so the
-#      Hamiltonian jumped at hold entry and exit by 6.4 and 7.3 kJ/mol of
-#      unrecorded work on average, structure dependent.
+# and the restraint-lambdas of every ladder: 'bound' measured on the pooled probe
+# frames (fe_protocol.measured_schedule on the springs' energy), the stages from
+# fe_protocol.STAGE_LADDERS. All of them go to lambda_schedule.gs as well.
 #
-#   3. Bound-state NPT  (npt_c_fe.mdp, the per-cycle 20 ns equilibration that
-#      boundfwd1 starts from): the elastic network ONLY, k = kB = enk, rate 0, no
-#      free-energy block. Without it the network switched on unrecorded at t = 0
-#      of boundfwd1 with a median 299 kJ/mol (single cycles up to 33,549), and 20
-#      of 920 cycles died at that grompp because a network pair had drifted beyond
-#      0.49 box during npt_c. A structure without a network gets 'pull = no'
-#      there, i.e. exactly the npt_fe physics. The network does NOT make a partner
-#      one body: it joins only CAs near cut ends, so the setup log counts the
-#      bodies it leaves per partner (see PART 2).
+# pull-coordN-initB needs GROMACS with merge request 6572; job_fe.run refuses a
+# grompp that reads it as an unknown key.
 #
-# The Boresch standard-state term is computed analytically (Boresch 2003 eq.32)
-# and written to boresch_analytical.gs for groscore_fe.py.
-#
-# Work bookkeeping for the unbinding/rebinding leg:
-#   W_total = W_pull (interface + Boresch-r, the moving coords) + W_dhdl (all
-#   force-constant switching). The moving coords are written FIRST so the pull
-#   integrator can sum the first (numinterdis + 1) force columns.
+# The Boresch standard-state term is computed analytically (Boresch 2003 eq.32) at
+# r0 + PULL_DIST and written to boresch_analytical.gs for groscore_fe.py, with the
+# closest heavy-atom distance between the partners once B is translated rigidly by
+# PULL_DIST along the anchor axis (release_gap_nm): the analytical release assumes
+# they no longer interact there.
 #
 # Usage:
 #   python make_boresch.py -f npt_probe_cluster.gro -m chain_map.gs > numpertres.gs
@@ -78,6 +60,7 @@ from scipy.spatial.distance import cdist
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pbc_tools
+import fe_protocol as P
 
 #------------------------------------------------------
 
@@ -113,8 +96,8 @@ parser.add_argument('-f', '--input', type=str, default="npt_probe_cluster.gro",
                          "--topol and --readback-index must match it.")
 parser.add_argument('-m', '--chainmap', type=str, required=True, help="Chain map file containing residue numbers for protein B (ligand side).")
 parser.add_argument('-T', '--temp', type=float, default=310.0, help="Temperature in K for the analytical term (default: 310).")
-parser.add_argument('--pull-dist', type=float, default=1.0, help="Maximum COM-COM separation added during unbinding, in nm (default: 1.0).")
-parser.add_argument('--pull-rate', type=float, default=0.00005, help="Pull rate in nm/ps (default: 0.00005, i.e. 1.0 nm over the 20 ns unbinding leg).")
+parser.add_argument('--pull-dist', type=float, default=P.PULL_DIST, help="COM-COM separation added over the ramp, in nm; must equal fe_protocol.PULL_DIST (default: %g)." % P.PULL_DIST)
+parser.add_argument('--pull-rate', type=float, default=None, help=argparse.SUPPRESS)  # fe-1.5; accepted and ignored
 parser.add_argument('--sd-max', dest='sd_max', type=float, default=SD_MAX_DEFAULT,
                     help="Drop interface pairs whose distance standard deviation "
                          "over the pooled probe replicas exceeds this, in nm "
@@ -182,8 +165,8 @@ R_GAS = 0.00831446261815324          # kJ/mol/K
 RT = R_GAS * args.temp               # kJ/mol
 V0 = 1.6605390671                    # nm^3, standard-state volume (1 mol/L)
 
-K_R = 4184.0                         # kJ/mol/nm^2  (= 10 kcal/mol/A^2)
-K_ANG_RAD = 334.72                   # kJ/mol/rad^2 (= 80 kcal/mol/rad^2)
+K_R = P.K_DIST                       # kJ/mol/nm^2  (= 10 kcal/mol/A^2), fe_protocol
+K_ANG_RAD = P.K_ANG                  # kJ/mol/rad^2 (= 80 kcal/mol/rad^2), fe_protocol
 DEG2RAD = math.pi / 180.0
 
 # GROMACS mixes units for angle pull coordinates: pull-coordN-init and -rate are
@@ -483,7 +466,9 @@ except (ValueError, IndexError, OSError):
 # aborted at 0.6, so a triad in between passed selection and then killed the run.
 # 0.6 leaves room for the interface pairs, which travel further than the Boresch
 # r does -- test4 measured a largest checked pair of 2.995 nm against a 4.101 nm
-# limit, 73%, while its own r0_release sat at 54%.
+# limit, 73%, while its own r0_release sat at 54%. In fe-2.0 they matter more, not
+# less: the last states of stage I sample the separated complex for the whole leg
+# with the springs at (nearly) zero strength, and GROMACS checks them all the same.
 R_LIMIT_FRAC = 0.6
 
 # The file can be present and still yield nothing for one side, e.g. an empty
@@ -1231,49 +1216,30 @@ def tri_area(p, q, r):
 import fe_protocol as P
 TRAJ_SKIP_PS = P.NPT_INIT_PS * P.PROBE_SKIP_FRAC
 
-# ONE PULL DISTANCE, IN ONE UNIT. fe_protocol gives every u_from/u_to in nm (lambda
-# is u/PULL_DIST there), and build_coords, pair_displacement, the stage rates and
-# the far-end hold test use them as nm. The first v1.5 round read them as fractions
-# of --pull-dist and multiplied by it once more, which agreed only while both
-# numbers were 1.0: with PULL_DIST = 1.5, the ramp rescaled to end at 1.5 nm and
-# --pull-dist 1.5, nptrev's Boresch r sat at ref_r + 2.25 nm while eq.32 released at
-# ref_r + 1.50, and bindfwdI moved its references 0.8505 nm in a 0.567 nm stage
-# (review R4). --pull-dist must still equal PULL_DIST: eq.32 releases the restraint
-# at ref_r + --pull-dist, which is the state the legs end in only if the ramp ends
-# at that distance too.
+# ONE PULL DISTANCE. eq.32 releases the restraint at ref_r + --pull-dist, which is
+# the state the ramp ends in only if its last stage moves the Boresch reference
+# there, and fe_protocol.RAMP ends at PULL_DIST. So the two must be one number.
 if abs(args.pull_dist - P.PULL_DIST) > 1e-9:
   abort("PULL_DIST_MISMATCH",
-        "--pull-dist %g nm differs from fe_protocol.PULL_DIST %g nm. The ramp ends "
-        "at PULL_DIST and eq.32 releases the Boresch restraint at ref_r + "
-        "--pull-dist, so the two must be the same distance"
-        % (args.pull_dist, P.PULL_DIST))
+        "--pull-dist %g nm differs from fe_protocol.PULL_DIST %g nm. The ramp ends at "
+        "PULL_DIST and eq.32 releases the Boresch restraint at ref_r + --pull-dist, so "
+        "the two must be the same distance" % (args.pull_dist, P.PULL_DIST))
 
-# The bound-state NPT every cycle runs before boundfwd1. job_fe.run copies its
-# template into the structure directory with the leg mdps, and the elastic-network
-# block is written into it at the end of PART 6. Checked here, before anything is
-# measured, because a setup that cannot write it must not finish: npt_c would run
-# without the network and switch it on at boundfwd1, the v1.3 defect.
-NPT_C_MDP = "npt_c_fe.mdp"
+# The NPT every repeat runs before its legs. job_fe.run copies its template into the
+# structure directory with the other mdps, and the elastic-network block is written
+# into it at the end of PART 6: the bound leg's l = 0 state carries the network, so
+# the NPT its states start from must carry it too.
+NPT_EQ_MDP = "npt_eq_fe.mdp"
+SEED_EQ_MDP = "seed_eq_fe.mdp"
 
-# Which pull block each leg carries, keyed by fe_protocol.legs()'s "block". Every
-# leg must name one, and every leg's mdp must already be here: write_pull_block
-# appends, so a missing file would otherwise be CREATED holding nothing but a pull
-# block, and only the cycle's grompp would notice.
-PULL_BLOCKS = ("unbind", "bound")
-_unblocked = [l.get("name", "?") for l in P.legs() if l.get("block") not in PULL_BLOCKS]
-if _unblocked:
-  abort("PROTOCOL_BLOCK_MISSING",
-        "fe_protocol.legs() gives no valid 'block' (one of %s) for %s; the pull "
-        "block a leg carries is never inferred from its name or kind"
-        % ("/".join(PULL_BLOCKS), ", ".join(_unblocked)))
-_absent = sorted({l["mdp"] for l in P.legs() if not os.path.isfile(l["mdp"])})
+# Every mdp must already be here: write_pull_block appends, so a missing file would
+# otherwise be CREATED holding nothing but a pull block, and only the leg's grompp
+# would notice.
+_absent = sorted(m for m in P.block_mdps() if not os.path.isfile(m))
 if _absent:
   abort("LEG_MDP_MISSING",
-        "leg mdp(s) not in %s: %s" % (os.getcwd(), " ".join(_absent)))
-if not os.path.isfile(NPT_C_MDP):
-  abort("NPT_C_MDP_MISSING",
-        "%s is not in %s; job_fe.run copies it with the leg mdps, and npt_c must "
-        "carry the elastic network" % (NPT_C_MDP, os.getcwd()))
+        "mdp(s) not in %s: %s; job_fe.run copies them from the settings tree before "
+        "this runs" % (os.getcwd(), " ".join(_absent)))
 
 R_GROUP = 0.70          # nm, radius of a candidate group about its seed CA
 N_MIN_ATOMS = 18        # backbone-only, so 18 atoms is 6 residues
@@ -1571,6 +1537,11 @@ def reassemble_backbone(X, M, ref, ref_box, n_first):
 SD_MAX_NM = args.sd_max if (args.sd_max or 0) > 0 else None
 
 
+# {(i, j): distance of that pair in every pooled probe frame}, kept by
+# reference_on_ensemble; None without a usable trajectory.
+IF_SERIES = None
+
+
 def reference_on_ensemble(pairs):
   """Re-reference each interface spring to its MEAN distance over the probe run.
 
@@ -1731,6 +1702,12 @@ def reference_on_ensemble(pairs):
       keep = ~drop
       pairs = [p for p, k in zip(pairs, keep) if k]
       mean = mean[keep]
+      d = d[:, keep]
+  # Every pooled frame's distance of every pair kept, for the bound ladder (PART 4c):
+  # those frames are samples of its lambda = 0 state, where dH/dlambda is the
+  # springs' energy itself.
+  global IF_SERIES
+  IF_SERIES = {(i, j): d[:, n] for n, (i, j, _) in enumerate(pairs)}
   return ([(i, j, float(m)) for (i, j, _), m in zip(pairs, mean)],
           "mean over %d frames from %d replica(s)" % (len(X), nrep))
 
@@ -2752,12 +2729,11 @@ else:
 # appropriate to the thermodynamic cycle.
 #======================================================
 
-# r0 for the standard-state release is the UNBOUND reference distance. The Boresch
-# distance coordinate is pulled out by args.pull_dist during unbinding, so the
-# restraint is released at (ref_r + pull_dist), not the bound ref_r. Using ref_r
-# here would be inconsistent with the pull work already spent moving it out, and
-# would leave the thermodynamic cycle unclosed. Only the distance moves; the
-# angle/dihedral references (rate 0) keep their measured values.
+# r0 for the standard-state release is the SEPARATED reference distance. The ramp
+# moves the Boresch distance reference out by PULL_DIST (args.pull_dist), so the
+# restraint is released at (ref_r + pull_dist), not the bound ref_r; anything else
+# would leave the cycle unclosed. Only the distance moves; the angle and dihedral
+# references keep their measured values.
 r0_release = ref_r + args.pull_dist
 
 # Covers both anchor modes, including every burial fallback that relaxes its own
@@ -2769,10 +2745,10 @@ r0_release = ref_r + args.pull_dist
 # snapshot r of the very groups measured here; the burial path has no such budget.
 if PULL_LIMIT and r0_release > R_LIMIT_FRAC * PULL_LIMIT:
   abort("BORESCH_R_TOO_LARGE",
-        "ref_r %.3f (%s) + pull_dist %.3f = %.3f nm exceeds 60%% of the GROMACS "
+        "ref_r %.3f (%s) + pull_dist %.3f = %.3f nm exceeds %.0f%% of the GROMACS "
         "pull limit %.3f nm (0.49 * shortest box vector); increase the editconf "
         "padding or reselect anchors"
-        % (ref_r, REF_SOURCE, args.pull_dist, r0_release, PULL_LIMIT))
+        % (ref_r, REF_SOURCE, args.pull_dist, r0_release, 100 * R_LIMIT_FRAC, PULL_LIMIT))
 
 thA0 = ref_thA * DEG2RAD
 thB0 = ref_thB * DEG2RAD
@@ -2909,6 +2885,151 @@ sys.stderr.write("make_boresch: %d interface springs at k = %.2f kJ/mol/nm^2 "
                  % (numinterdis, args.sum_k / max(numinterdis, 1), _n_snapshot,
                     CANDIDATE_CUT))
 
+#------------------------------------------------------
+# The path each interface reference travels during the pull.
+#
+# Every interface coordinate used to be written with the SAME rate, so every
+# reference grew by u while the partner actually underwent a rigid translation of u
+# along the pull axis. Those agree only for pairs parallel to the axis. On 2KTF's
+# real geometry the disagreement reaches 2.51 A rms and 7.25 A on the worst pair,
+# and it is a strain of 786 kJ/mol at u = 1 that no physics asked for: the springs
+# spend the whole ramp demanding a configuration no rigid motion can reach. Stage C
+# pays 42.8 kJ/mol of dhdl hysteresis for it (measured by decomposing dH/dlambda
+# per coordinate, where the Boresch coordinates account for 0.20), and stage A's
+# pull friction peaks exactly where this term is already worth tens of kJ/mol.
+#
+# So each reference now follows |r_i + u*n| instead of |r_i| + u, with n the pull
+# axis. A pull reference moves linearly within a leg (fe-1.5: at a constant rate in
+# time; fe-2.0: from init to pull-coordN-initB in lambda), so what is written is the
+# chord of that curve across the leg -- and because the ramp is staged, that is one
+# chord per stage, which brings the worst mismatch anywhere on the path from 2.51 A
+# down to 0.12 A. This is why fe-2.0 runs one ladder per stage (fe_protocol.py, WHY
+# ONE LADDER PER STAGE).
+#
+# This does NOT remove the pulling. The springs still have to lag behind their
+# references to drag the partner out. What goes away is the separate demand that
+# the interface deform.
+# _PULL_VEC is the snapshot P3->L1, the raw difference unless -f splits it (see
+# where it is set).
+PULL_AXIS = _PULL_VEC / np.linalg.norm(_PULL_VEC)
+
+# Each spring's pair vector in -f, minimum-imaged like its distance, since that is
+# the vector GROMACS pulls along. A spring is a contact, far shorter than half the
+# box, so on a frame in one piece this is the plain difference bit for bit.
+_pair_vec = min_image_vec(np.array([np.array(prot2_data[j][4:7], dtype=float)
+                                    - np.array(prot1_data[i][4:7], dtype=float)
+                                    for i, j, _ in interdis]), INPUT_BOX) \
+            if interdis else np.empty((0, 3))
+
+
+def pair_displacement(u):
+  """How far each interface reference should have moved once the partner has
+  translated u nm along the pull axis. Zero at u = 0 by construction, so it
+  composes with the ensemble-mean reference rather than replacing it."""
+  if not len(_pair_vec):
+    return np.empty(0)
+  d0 = np.linalg.norm(_pair_vec, axis=1)
+  return np.linalg.norm(_pair_vec + u * PULL_AXIS, axis=1) - d0
+
+
+# THE COMPOSED REFERENCE CAN CROSS ZERO. An interface reference travels
+#
+#     ref_i(u) = dist_i + |r_i + u*L*n| - |r_i|
+#
+# where dist_i is the ensemble mean over the pooled probe replicas and r_i is the
+# pair vector in the single reference frame, the last frame of replica 1. The two
+# disagree in length. For a pair whose frame vector points against the pull axis
+# the second term falls by up to |r_i| - |r_i x n| before it rises again, and when
+# the frame put the pair further apart than its mean by more than its offset from
+# the axis, that fall exceeds dist_i and the reference goes negative. GROMACS
+# refuses that wherever it happens: grompp rejects a negative pull-coordN-init, and
+# mdrun stops at the first step where init + rate*t < 0 with "Pull reference
+# distance for coordinate N (-0.000000) needs to be non-negative". The value prints
+# as -0.000000 because it is one step of rate*dt below zero. The crossing step is
+# fixed by the mdp, so the leg dies at the same step in every cycle and the retry
+# dies with it.
+#
+# The second HADDOCK pass (v1.3) lost 1IBR (pull-coord780 in stage G: frame 0.553
+# nm against a mean of 0.369, 11 degrees off antiparallel), 2B42 (pull-coord666, G)
+# and 1BVN (pull-coord357, H) this way in every cycle, and the first pass lost 1AKJ
+# (pull-coord164, G). 1OPH came within 0.020 nm of it.
+#
+# A FLOOR AT THE STAGE BOUNDARIES IS ENOUGH. A GROMACS reference moves in a straight
+# line within a stage, and a chord between two values at or above the floor stays
+# above it. It leaves u = 0 alone (dist_i is a heavy-atom contact distance) and
+# u = 1 does not matter (kB = 0 there), so the end states and the free energy are
+# unchanged. In fe-2.0 the same holds for initB, which grompp checks like init. Only the path of a pair that would otherwise demand a negative distance
+# is reshaped, at a point where its spring is already down to (1 - lambda) of full
+# strength. A chord that stays above the floor keeps its arithmetic bit for bit.
+#
+# NOT ZERO. init is written to 1e-8 nm and rate to ten significant digits, and mdrun
+# evaluates init + rate*t with both read in single precision, so a chord aimed at
+# exactly 0 ends one rounding error below it about half the time and dies on its
+# last step. 0.005 nm is below the lowest boundary reference of every structure that
+# ran (0.012 nm, 1IBR at u = 0.379), so the 43 structures that completed the ramp get
+# the same pull blocks, and the stages the three lost structures completed are
+# unchanged.
+PULL_REF_FLOOR_NM = 0.005
+
+
+def interface_chord(dist, d_from, d_to):
+  """(init, move) of one interface reference across one stage: the chord of
+  dist + pair_displacement(u) between the stage's two boundaries, floored at
+  PULL_REF_FLOOR_NM. A chord that never reaches the floor keeps the original
+  arithmetic exactly."""
+  a, b = dist + d_from, dist + d_to
+  if a >= PULL_REF_FLOOR_NM and b >= PULL_REF_FLOOR_NM:
+    return a, d_to - d_from
+  a = max(a, PULL_REF_FLOOR_NM)
+  return a, max(b, PULL_REF_FLOOR_NM) - a
+
+
+def report_ref_floor():
+  """One line in the setup log: the lowest interface reference at any stage
+  boundary, and how many coordinates the floor holds up."""
+  low, worst = set(), None
+  for u in P.boundaries():
+    d = pair_displacement(u)
+    for n, (_i, _j, dist) in enumerate(interdis):
+      v = dist + float(d[n])
+      if worst is None or v < worst[0]:
+        worst = (v, n + 1, u)
+      if v < PULL_REF_FLOOR_NM:
+        low.add(n + 1)
+  if worst is not None:
+    sys.stderr.write("make_boresch: lowest interface reference on the ramp %.4f nm "
+                     "(pull-coord%d at u = %.3f); %d coordinate(s) floored at %.3f nm\n"
+                     % (worst[0], worst[1], worst[2], len(low), PULL_REF_FLOOR_NM))
+
+
+# Sum-k is a budget split over however many springs there are, so N and k never
+# move independently and the collective stiffness is whatever --sum-k says.
+#
+# WHAT IT BUYS AND WHAT IT COSTS. The bound leg's work is 0.5*sum_k*<(d-r0)^2>, so
+# both the work and its cycle-to-cycle spread are proportional to it, and that leg
+# carried 80% of the dG_bind variance under fe-1.5's switching. Under fe-2.0 it
+# sets the bound ladder's thermodynamic length instead (PART 4c). Against that, the springs are the only thing
+# pulling at the start of the ramp -- the Boresch distance coordinate has k = 0 at
+# lambda = 0 and only reaches full strength at the far end -- and a given pulling
+# force needs a lag of F/sum_k, so a softer set has to stretch further to do the
+# same job. Measured on test5 at the stage-A friction peak, the genuine lag is
+# 0.67 A at 25000 and scales inversely:
+#
+#     sum_k    25000   18000   12500    8000    5000
+#     lag       0.67    0.93    1.34    2.10    3.36  A
+#
+# For scale, test5 ran with 2.5 A of imposed reference error on top of that lag and
+# still rebound (2.31 A RMSD, 43/47 cycles under 3 A). The pull-path correction
+# above removes that error, so spending part of the recovered headroom on a softer
+# spring is a trade the same interface has already shown it can absorb -- but it is
+# a trade, and it is why this is a knob with a recorded value rather than a new
+# default.
+k_inter = args.sum_k / numinterdis if numinterdis > 0 else 0.0
+sys.stderr.write("make_boresch: k_inter = %.4f kJ/mol/nm^2 (sum_k %.0f over %d springs)\n"
+                 % (k_inter, args.sum_k, numinterdis))
+report_ref_floor()
+
+
 # The contact list the rebinding QC checks recovery against, written now that the
 # set and its references are both final. utils/interface_qc.py reads it rather than
 # reparsing the pull block and takes ref_nm from column 3; the frame distance the
@@ -2924,6 +3045,103 @@ with open("interface_contacts.gs", "w") as _f:
              % (a[3], b[3], dist, a[0], a[1], a[2], b[0], b[1], b[2],
                 _snap_of.get((i, j), float("nan"))))
 
+#======================================================
+# PART 4c - The lambda ladders, the far end, and the gap the release assumes
+#
+# bound: the probe frames are samples of its l = 0 state (but for the elastic
+# network, which the probe does not carry), and dH/dl there is the springs' energy
+# u = sum_i 0.5 k_inter (d_i - r0_i)^2 itself, at the references just settled.
+# fe_protocol.measured_schedule places the states at equal thermodynamic length. It
+# is measured per structure because it spreads widely: 2-6 kT on seven of eight
+# structures measured, 31 kT on 1DFJ. Without probe frames there is nothing to
+# measure, and BOUND_FALLBACK is used and said.
+#
+# stages: fixed by the protocol (fe_protocol.py, LAMBDA SPACING), from fe-1.5's own
+# trajectories; written here so that lambda_schedule.gs holds every ladder.
+#
+# far end: the states at the end of stage I sample the separated complex with the
+# springs at (nearly) zero strength, for the whole leg, and GROMACS checks every
+# spring's distance against 0.49 * box all the same. This is the check that killed 8
+# of 14 of fe-1.5's far-end holds before it dropped the springs there; a ladder
+# cannot drop them, since every state must carry the same coordinates. The box is
+# sized by job_fe.run (measure_box.py); the largest spring reference at u = PULL_DIST
+# against the limit is logged here so that a failure can be read against it.
+#
+# release gap: the closest heavy-atom distance between the partners in -f once B is
+# translated rigidly by PULL_DIST along P3 -> L1, the direction the ramp moves it.
+# The analytical release treats the partners as not interacting there.
+#======================================================
+
+BOUND_FALLBACK = (0.0, 0.02, 0.05, 0.1, 0.18, 0.3, 0.46, 0.7, 1.0)
+_kT = R_GAS * args.temp
+SCHED = {}
+_cols = [IF_SERIES.get((i, j)) for i, j, _ in interdis] if IF_SERIES else []
+if numinterdis and _cols and all(c is not None for c in _cols):
+  _D = np.array(_cols)                                    # (springs, frames)
+  _dev = _D - np.array([dist for _, _, dist in interdis])[:, None]
+  _u = 0.5 * k_inter * (_dev ** 2).sum(0) / _kT
+  _rho = _dev.var(1) * k_inter / _kT
+  _sch = P.measured_schedule(_u, rho=_rho)
+  SCHED["bound"] = dict(lambdas=_sch["lambdas"], L=_sch["L"], sigma=_sch["sigma_pred"],
+                        source="probe_frames_%d" % _D.shape[1])
+  sys.stderr.write("make_boresch: bound ladder from %d probe frames: thermodynamic length "
+                   "%.2f kT, %d states, predicted neighbour width %.2f kT; spring energy "
+                   "at l = 0 %.1f +- %.1f kT (effective samples at l = 1: %.0f)\n"
+                   % (_D.shape[1], _sch["L"], _sch["n"], _sch["sigma_pred"], _u.mean(),
+                      _u.std(), _sch["ess_min"]))
+else:
+  SCHED["bound"] = dict(lambdas=list(BOUND_FALLBACK), L=float("nan"), sigma=float("nan"),
+                        source="fallback_no_probe_frames")
+  sys.stderr.write("make_boresch: WARNING - no probe frames to measure the bound ladder "
+                   "on; using the fallback ladder %s\n"
+                   % " ".join("%g" % x for x in BOUND_FALLBACK))
+for _l in P.stage_legs():
+  _L = P.STAGE_LENGTH_KT[_l["stage"]]
+  SCHED[_l["name"]] = dict(lambdas=list(_l["ladder"]), L=_L, sigma=_L / (len(_l["ladder"]) - 1),
+                           source="fe_protocol_p90")
+with open("lambda_schedule.gs", "w") as _f:
+  _f.write("# GroScore-FE lambda ladders (restraint-lambdas), protocol %s, T = %g K\n"
+           % (P.PROTOCOL_ID, args.temp))
+  _f.write("# leg  n_states  L_kT  sigma_pred_kT  source  lambdas...\n")
+  for _leg in P.leg_names():
+    _d = SCHED[_leg]
+    _f.write("%s %d %.4f %.4f %s %s\n" % (_leg, len(_d["lambdas"]), _d["L"], _d["sigma"],
+                                          _d["source"], " ".join("%.6f" % x for x in _d["lambdas"])))
+
+FAR_REF_MAX = float("nan")
+if numinterdis:
+  _far = np.array([dist for _, _, dist in interdis]) + pair_displacement(args.pull_dist)
+  FAR_REF_MAX = float(_far.max())
+  sys.stderr.write("make_boresch: largest spring reference at u = %g nm %.3f nm (pull-coord%d)%s. "
+                   "The last states of stage I hold those springs at (nearly) zero strength, "
+                   "so their pairs drift further than this; fe-1.5's far-end hold reached "
+                   "3.88 nm on 2KTF.\n"
+                   % (args.pull_dist, FAR_REF_MAX, int(_far.argmax()) + 1,
+                      ", %.0f%% of the 0.49-box limit %.3f nm" % (100 * FAR_REF_MAX / PULL_LIMIT,
+                                                                   PULL_LIMIT)
+                      if PULL_LIMIT else ""))
+
+_ax = _PULL_VEC / np.linalg.norm(_PULL_VEC)
+def _heavy(rows):
+  return np.array([r[4:7] for r in rows
+                   if not r[2].lstrip("0123456789").upper().startswith("H")], dtype=float)
+_hA, _hB = _heavy(prot1_data), _heavy(prot2_data)
+RELEASE_GAP = float(cdist(_hA, _hB + args.pull_dist * _ax).min()) if len(_hA) and len(_hB) else float("nan")
+BOUND_GAP = float(cdist(_hA, _hB).min()) if len(_hA) and len(_hB) else float("nan")
+_rvdw = None
+try:
+  for _line in open(P.stage_legs()[-1]["mdp"]):
+    if _line.split("=")[0].strip() == "rvdw":
+      _rvdw = float(_line.split("=")[1].split(";")[0])
+except (OSError, ValueError, IndexError):
+  pass
+sys.stderr.write("make_boresch: release gap %.3f nm (closest heavy atoms after a rigid %.2f nm "
+                 "translation of the ligand side along P3->L1; %.3f nm bound)%s\n"
+                 % (RELEASE_GAP, args.pull_dist, BOUND_GAP,
+                    "" if _rvdw is None or RELEASE_GAP >= _rvdw else
+                    " -- WARNING: inside rvdw %.2f nm, so the partners may still interact where "
+                    "the restraint is released analytically" % _rvdw))
+
 with open("boresch_analytical.gs", "w") as f:
   f.write("# Boresch standard-state analytical term (eq. 32)\n")
   f.write("# dG_release: free energy of removing the Boresch restraint to the\n")
@@ -2938,19 +3156,27 @@ with open("boresch_analytical.gs", "w") as f:
   f.write("n_probe_replicas      %d\n" % len(TRAJ_PAIRS))
   f.write("r0_release_nm         %.6f\n" % r0_release)
   f.write("pull_dist_nm          %.6f\n" % args.pull_dist)
-  # Recorded so the work integration always uses the rate this structure was
-  # actually run with: integrate.py multiplies the time integral of the pull
-  # force by the rate, so a mismatch silently rescales every pull work.
-  f.write("pull_rate_nm_ps       %.8f\n" % args.pull_rate)
-  # Recorded next to the geometry because it scales every work in the bound leg:
-  # a cycle re-integrated later, or two runs compared, must be readable without
-  # having to remember which sum-k the directory was set up with.
-  f.write("sum_k_kJ_mol_nm2      %.4f\n" % args.sum_k)
+  f.write("k_dist_kJ_mol_nm2     %.4f\n" % K_R)
+  f.write("k_ang_kJ_mol_rad2     %.4f\n" % K_ANG_RAD)
+  # The closest heavy atoms once the ligand side is translated by PULL_DIST along
+  # the anchor axis, and in the bound frame: eq.32 treats the partners at the first
+  # as not interacting (PART 4c).
+  f.write("release_gap_nm        %.4f\n" % RELEASE_GAP)
+  f.write("bound_gap_nm          %.4f\n" % BOUND_GAP)
+  # The interface springs and what selected and scaled them.
   f.write("n_interface_springs   %d\n" % numinterdis)
-  # Recorded for the same reason as sum_k: it selects WHICH springs exist, so two
-  # directories built at different values do not have comparable bound legs.
+  f.write("k_inter_kJ_mol_nm2    %.6f\n" % k_inter)
+  f.write("sum_k_kJ_mol_nm2      %.4f\n" % args.sum_k)
   f.write("sd_max_nm             %s\n"
           % ("%.4f" % SD_MAX_NM if SD_MAX_NM is not None else "off"))
+  f.write("far_spring_ref_nm     %.4f\n" % FAR_REF_MAX)
+  f.write("pull_limit_nm         %.4f\n" % (PULL_LIMIT or float("nan")))
+  f.write("u_boundaries          %s\n" % " ".join("%.4f" % b for b in P.boundaries()))
+  f.write("protocol_id           %s\n" % P.PROTOCOL_ID)
+  for _leg in P.leg_names():
+    f.write("states_%-15s%d  # L %.3f kT, predicted neighbour width %.3f kT, %s\n"
+            % (_leg, len(SCHED[_leg]["lambdas"]), SCHED[_leg]["L"], SCHED[_leg]["sigma"],
+               SCHED[_leg]["source"]))
   f.write("ref_thetaA_deg        %.4f\n" % ref_thA)
   f.write("ref_thetaB_deg        %.4f\n" % ref_thB)
   f.write("ref_phiA_deg          %.4f\n" % ref_phA)
@@ -3043,178 +3269,16 @@ compute_pbcatoms()
 # k (state A), kB (state B). Groups are declared once and referenced by index.
 #======================================================
 
-# interdis is already final here: PART 4b settled both which pairs are restrained
-# and where each one sits, so every leg below sees the same set and the same
-# references. All that is left is the path they travel.
-#------------------------------------------------------
-# The path each interface reference travels during the pull.
-#
-# Every interface coordinate used to be written with the SAME rate, so every
-# reference grew by u while the partner actually underwent a rigid translation of u
-# along the pull axis. Those agree only for pairs parallel to the axis. On 2KTF's
-# real geometry the disagreement reaches 2.51 A rms and 7.25 A on the worst pair,
-# and it is a strain of 786 kJ/mol at u = 1 that no physics asked for: the springs
-# spend the whole ramp demanding a configuration no rigid motion can reach. Stage C
-# pays 42.8 kJ/mol of dhdl hysteresis for it (measured by decomposing dH/dlambda
-# per coordinate, where the Boresch coordinates account for 0.20), and stage A's
-# pull friction peaks exactly where this term is already worth tens of kJ/mol.
-#
-# So each reference now follows |r_i + u*n| instead of |r_i| + u, with n the pull
-# axis. A GROMACS pull rate is constant within a leg, so what is written is the
-# chord of that curve across the leg -- and because the ramp is already staged,
-# that is one chord per stage, which brings the worst mismatch anywhere on the path
-# from 2.51 A down to 0.12 A.
-#
-# This does NOT remove the pulling. The springs still have to lag behind their
-# references to drag the partner out, and that lag is the friction the method is
-# measuring. What goes away is the separate demand that the interface deform.
-# _PULL_VEC is the snapshot P3->L1, the raw difference unless -f splits it (see
-# where it is set).
-PULL_AXIS = _PULL_VEC / np.linalg.norm(_PULL_VEC)
-
-# Each spring's pair vector in -f, minimum-imaged like its distance, since that is
-# the vector GROMACS pulls along. A spring is a contact, far shorter than half the
-# box, so on a frame in one piece this is the plain difference bit for bit.
-_pair_vec = min_image_vec(np.array([np.array(prot2_data[j][4:7], dtype=float)
-                                    - np.array(prot1_data[i][4:7], dtype=float)
-                                    for i, j, _ in interdis]), INPUT_BOX) \
-            if interdis else np.empty((0, 3))
-
-
-def pair_displacement(u):
-  """How far each interface reference should have moved once the partner has
-  translated u nm along the pull axis. Zero at u = 0 by construction, so it
-  composes with the ensemble-mean reference rather than replacing it."""
-  if not len(_pair_vec):
-    return np.empty(0)
-  d0 = np.linalg.norm(_pair_vec, axis=1)
-  return np.linalg.norm(_pair_vec + u * PULL_AXIS, axis=1) - d0
-
-
-# THE COMPOSED REFERENCE CAN CROSS ZERO. An interface reference travels
-#
-#     ref_i(u) = dist_i + |r_i + u*L*n| - |r_i|
-#
-# where dist_i is the ensemble mean over the pooled probe replicas and r_i is the
-# pair vector in the single reference frame, the last frame of replica 1. The two
-# disagree in length. For a pair whose frame vector points against the pull axis
-# the second term falls by up to |r_i| - |r_i x n| before it rises again, and when
-# the frame put the pair further apart than its mean by more than its offset from
-# the axis, that fall exceeds dist_i and the reference goes negative. GROMACS
-# refuses that wherever it happens: grompp rejects a negative pull-coordN-init, and
-# mdrun stops at the first step where init + rate*t < 0 with "Pull reference
-# distance for coordinate N (-0.000000) needs to be non-negative". The value prints
-# as -0.000000 because it is one step of rate*dt below zero. The crossing step is
-# fixed by the mdp, so the leg dies at the same step in every cycle and the retry
-# dies with it.
-#
-# The second HADDOCK pass (v1.3) lost 1IBR (pull-coord780 in stage G: frame 0.553
-# nm against a mean of 0.369, 11 degrees off antiparallel), 2B42 (pull-coord666, G)
-# and 1BVN (pull-coord357, H) this way in every cycle, and the first pass lost 1AKJ
-# (pull-coord164, G). 1OPH came within 0.020 nm of it.
-#
-# A FLOOR AT THE STAGE BOUNDARIES IS ENOUGH. A GROMACS reference moves in a straight
-# line within a stage, and a chord between two values at or above the floor stays
-# above it. It leaves u = 0 alone (dist_i is a heavy-atom contact distance) and
-# u = 1 does not matter (kB = 0 there), so the end states and the free energy are
-# unchanged. Only the path of a pair that would otherwise demand a negative distance
-# is reshaped, at a point where its spring is already down to (1 - lambda) of full
-# strength. A chord that stays above the floor keeps its arithmetic bit for bit.
-#
-# NOT ZERO. init is written to 1e-8 nm and rate to ten significant digits, and mdrun
-# evaluates init + rate*t with both read in single precision, so a chord aimed at
-# exactly 0 ends one rounding error below it about half the time and dies on its
-# last step. 0.005 nm is below the lowest boundary reference of every structure that
-# ran (0.012 nm, 1IBR at u = 0.379), so the 43 structures that completed the ramp get
-# the same pull blocks, and the stages the three lost structures completed are
-# unchanged.
-PULL_REF_FLOOR_NM = 0.005
-
-
-def interface_chord(dist, d_from, d_to):
-  """(init, move) of one interface reference across one stage: the chord of
-  dist + pair_displacement(u) between the stage's two boundaries, floored at
-  PULL_REF_FLOOR_NM. A chord that never reaches the floor keeps the original
-  arithmetic exactly."""
-  a, b = dist + d_from, dist + d_to
-  if a >= PULL_REF_FLOOR_NM and b >= PULL_REF_FLOOR_NM:
-    return a, d_to - d_from
-  a = max(a, PULL_REF_FLOOR_NM)
-  return a, max(b, PULL_REF_FLOOR_NM) - a
-
-
-def report_ref_floor():
-  """One line in the setup log: the lowest interface reference at any stage
-  boundary, and how many coordinates the floor holds up."""
-  low, worst = set(), None
-  for u in P.boundaries():
-    d = pair_displacement(u)
-    for n, (_i, _j, dist) in enumerate(interdis):
-      v = dist + float(d[n])
-      if worst is None or v < worst[0]:
-        worst = (v, n + 1, u)
-      if v < PULL_REF_FLOOR_NM:
-        low.add(n + 1)
-  if worst is not None:
-    sys.stderr.write("make_boresch: lowest interface reference on the ramp %.4f nm "
-                     "(pull-coord%d at u = %.3f); %d coordinate(s) floored at %.3f nm\n"
-                     % (worst[0], worst[1], worst[2], len(low), PULL_REF_FLOOR_NM))
-
-
-# Sum-k is a budget split over however many springs there are, so N and k never
-# move independently and the collective stiffness is whatever --sum-k says.
-#
-# WHAT IT BUYS AND WHAT IT COSTS. The bound leg's work is 0.5*sum_k*<(d-r0)^2>, so
-# both the work and its cycle-to-cycle spread are proportional to it, and that leg
-# carries 80% of the dG_bind variance. Against that, the springs are the only thing
-# pulling at the start of the ramp -- the Boresch distance coordinate has k = 0 at
-# lambda = 0 and only reaches full strength at the far end -- and a given pulling
-# force needs a lag of F/sum_k, so a softer set has to stretch further to do the
-# same job. Measured on test5 at the stage-A friction peak, the genuine lag is
-# 0.67 A at 25000 and scales inversely:
-#
-#     sum_k    25000   18000   12500    8000    5000
-#     lag       0.67    0.93    1.34    2.10    3.36  A
-#
-# For scale, test5 ran with 2.5 A of imposed reference error on top of that lag and
-# still rebound (2.31 A RMSD, 43/47 cycles under 3 A). The pull-path correction
-# above removes that error, so spending part of the recovered headroom on a softer
-# spring is a trade the same interface has already shown it can absorb -- but it is
-# a trade, and it is why this is a knob with a recorded value rather than a new
-# default.
-k_inter = args.sum_k / numinterdis if numinterdis > 0 else 0.0
-
 def boresch_group_ndx(role):
   return "bor_%s" % role
-
-def leg_ps(filename):
-  """Length of a leg in ps, read from the mdp it is about to be written into.
-
-  The unbinding leg is split into stages of different length, so each stage needs
-  its own pull rate. Deriving that rate from the mdp's own nsteps*dt means the
-  rate and the leg length cannot drift apart: they are the same number by
-  construction, rather than two constants that have to be kept in step by hand.
-  Returns None if the file is unreadable, and the caller then refuses to write."""
-  try:
-    ns = dt = None
-    for line in open(filename):
-      k = line.split("=")[0].strip()
-      if k == "nsteps":
-        ns = int(float(line.split("=")[1].split(";")[0]))
-      elif k == "dt":
-        dt = float(line.split("=")[1].split(";")[0])
-    return None if (ns is None or dt is None) else ns * dt
-  except (OSError, ValueError, IndexError):
-    return None
-
 
 def elastic_network_coords(gidx):
   """The elastic network as pull coordinates: every intra-partner CA pair of
   build_elastic_network, k = kB = enk and rate 0, so it is the same restraint at
-  every lambda. Marked en=True, which is how the far-end hold keeps it.
+  every lambda. Marked en=True.
 
-  One definition for every block that carries it (both leg families, nptrev and
-  npt_c_fe.mdp), so 'the same network' holds by construction. gidx registers the
+  One definition for every block that carries it (bound, every stage and
+  npt_eq_fe.mdp), so 'the same network' holds by construction. gidx registers the
   pull groups in the caller's numbering, receptor pairs first, each pair's first
   atom first, the order the leg blocks have always used."""
   out = []
@@ -3224,29 +3288,38 @@ def elastic_network_coords(gidx):
       g1 = gidx("a_%d" % data[keep[i]][3])
       g2 = gidx("a_%d" % data[keep[j]][3])
       out.append(dict(geometry="distance", dim="Y Y Y", groups=[g1, g2],
-                      init=dist, rate=0.0, k=enk, kB=enk, en=True))
+                      init=dist, initB=dist, rate=0.0, k=enk, kB=enk, en=True))
   return out
 
 
-def build_coords(family, direction, u_from=None, u_to=None, ps=None):
-  """Return (pull_groups, coords) for a leg.
+def build_coords(family, leg=None):
+  """Return (pull_groups, coords) for one restraint block.
 
-  family    : 'unbind'  -> interface(moving, k->0) + EN(fixed) + Boresch(0->full)
-              'bound'   -> interface(fixed, 0->full) + EN(fixed), no Boresch
-              'en'      -> EN(fixed) only, for npt_c_fe.mdp
-  direction : 'fwd' or 'rev'. With u_from/u_to given this only selects the
-              family's endpoint conventions; the geometry comes from u_from/u_to.
+  family : 'stage' -> the ramp stage `leg` (an fe_protocol.legs() entry):
+                      interface springs (moving, fading), the Boresch distance
+                      (moving, switched on), the elastic network, the two angles
+                      and three dihedrals (fixed references, switched on)
+           'bound' -> interface springs at their bound references, k 0 -> k_inter,
+                      and the elastic network; no Boresch
+           'en'    -> the elastic network only, for npt_eq_fe.mdp
 
-  u_from/u_to are the distance in nm the reference has travelled at the start and
-  end of THIS stage, as fe_protocol gives them, so a stage covering 0.3 -> 1.0
-  starts its moving coordinates already 0.3 nm out and moves the remaining 0.7 nm
-  over `ps`. pull-coordN-start = no makes init absolute, so this offset is
-  mandatory: without it stage B would jump back to the bound geometry. u_from ==
-  u_to gives rate 0, which is what makes a hold contribute no work. They are never
-  scaled by --pull-dist (see ONE PULL DISTANCE).
+  A stage's A and B states are the stage's two ends, u_from and u_to, at ramp
+  lambda u / PULL_DIST: k and kB are the force constants there, init and initB the
+  references there. GROMACS interpolates both linearly in restraint-lambdas, as
+  fe-1.5's switching legs did in time (k through delta-lambda, the reference
+  through the pull rate), so the stage's ladder visits fe-1.5's Hamiltonians. The
+  order of the coordinates is fe-1.5's: interface, Boresch r, network, angles.
 
-  Omitting them reproduces the old single-stage behaviour (0 -> --pull-dist
-  forward, --pull-dist -> 0 reverse) at the constant --pull-rate.
+  Every rate is 0: a reference moves through lambda (pull-coordN-initB), never in
+  time, and the seeding pull moves it with delta-lambda.
+
+  The Boresch groups and vectors are those of BORESCH_VECTORS:
+    r        [P3, L1]                 P3->L1
+    theta_A  [P3, P2, P3, L1]         angle at P3 between P2 and L1
+    theta_B  [L1, P3, L1, L2]         angle at L1 between P3 and L2
+    phi_A    [P1, P2, P2, P3, P3, L1]
+    phi_B    [P2, P3, P3, L1, L1, L2]
+    phi_C    [P3, L1, L1, L2, L2, L3]
   """
   pull_groups = []          # list of ndx group names (index = position+1)
   group_index = {}          # ndx name -> pull-group index
@@ -3258,110 +3331,54 @@ def build_coords(family, direction, u_from=None, u_to=None, ps=None):
     return group_index[ndx_name]
 
   coords = []
-  sign = 1.0 if direction == "fwd" else -1.0
-  if u_from is None:                       # legacy single-stage behaviour
-    u_from = 0.0 if direction == "fwd" else args.pull_dist
-    u_to = args.pull_dist if direction == "fwd" else 0.0
-    stage_rate = sign * args.pull_rate
-  else:
-    # Rate follows from the distance this stage covers and the time it is given.
-    stage_rate = 0.0 if (u_to == u_from or not ps) else (u_to - u_from) / ps
-  off = u_from                             # where this stage's references start
-
-  if family == "unbind":
-    # 1) Interface restraints FIRST (moving) so pull integrator sums them first.
-    #
-    # Each one follows its own chord of |r_i + u*n| across this stage rather than
-    # the common scalar rate; see the note at PULL_AXIS. weight is that chord as a
-    # fraction of the stage's nominal displacement, and it is what integrate.py
-    # needs to turn the summed pull force back into work -- with one rate per
-    # coordinate, rate_common * integral(sum F) is no longer the work, and
-    # sum(rate_i * integral(F_i)) is.
-    _leg_ps = ps if ps else (args.pull_dist / abs(args.pull_rate)
-                             if args.pull_rate else 0.0)
-    _d_from, _d_to = pair_displacement(u_from), pair_displacement(u_to)
-    _nominal = u_to - u_from
+  if family == "stage":
+    u0, u1 = leg["u_from"], leg["u_to"]
+    l0, l1 = leg["lam_from"], leg["lam_to"]
+    # 1) Interface springs, each on its own chord of |r_i + u*n| (PULL_AXIS), fading
+    #    k_inter (1 - lambda).
+    d0, d1 = pair_displacement(u0), pair_displacement(u1)
     for n, (i, j, dist) in enumerate(interdis):
       g1 = gidx("a_%d" % prot1_data[i][3])
       g2 = gidx("a_%d" % prot2_data[j][3])
-      _init, _move = interface_chord(dist, float(_d_from[n]), float(_d_to[n]))
+      init, move = interface_chord(dist, float(d0[n]), float(d1[n]))
       coords.append(dict(geometry="distance", dim="Y Y Y", groups=[g1, g2],
-                         init=_init,
-                         rate=(_move / _leg_ps if _leg_ps else 0.0),
-                         k=k_inter, kB=0.0,
-                         weight=(_move / _nominal if _nominal else 1.0)))
-    # 2) Boresch distance r (moving) - the coord that takes over the pulling.
-    # This one IS the pull axis, so its reference does grow by the full nominal
-    # amount and its weight is exactly 1: the correction above is about the
-    # interface coordinates, which point every other way.
+                         init=init, initB=init + move, rate=0.0,
+                         k=k_inter * (1.0 - l0), kB=k_inter * (1.0 - l1), spring=True))
+    # 2) Boresch distance r, the pull axis itself, so its reference moves by the
+    #    full nominal amount.
     gP3 = gidx(boresch_group_ndx("P3"))
     gL1 = gidx(boresch_group_ndx("L1"))
     coords.append(dict(geometry="distance", dim="Y Y Y", groups=[gP3, gL1],
-                       init=ref_r + off, rate=stage_rate, k=0.0, kB=K_R,
-                       boresch=True, weight=1.0))
+                       init=ref_r + u0, initB=ref_r + u1, rate=0.0,
+                       k=K_R * l0, kB=K_R * l1, boresch=True))
     # 3) Elastic network (fixed, no lambda dependence).
     coords += elastic_network_coords(gidx)
-    # 4) Boresch angles + dihedrals (fixed reference, k switched 0 -> full).
+    # 4) Boresch angles and dihedrals (fixed references).
     gP2 = gidx(boresch_group_ndx("P2"))
     gP1 = gidx(boresch_group_ndx("P1"))
     gL2 = gidx(boresch_group_ndx("L2"))
     gL3 = gidx(boresch_group_ndx("L3"))
-    # theta_A = angle(P2, P3, L1): vectors P3->P2 and P3->L1
-    coords.append(dict(geometry="angle", dim="Y Y Y", groups=[gP3, gP2, gP3, gL1],
-                       init=ref_thA, rate=0.0, k=0.0, kB=K_ANG_RAD, boresch=True))
-    # theta_B = angle(P3, L1, L2): vectors L1->P3 and L1->L2
-    coords.append(dict(geometry="angle", dim="Y Y Y", groups=[gL1, gP3, gL1, gL2],
-                       init=ref_thB, rate=0.0, k=0.0, kB=K_ANG_RAD, boresch=True))
-    # phi_A = dihedral(P1, P2, P3, L1): vectors P1->P2, P2->P3, P3->L1
-    coords.append(dict(geometry="dihedral", dim="Y Y Y",
-                       groups=[gP1, gP2, gP2, gP3, gP3, gL1],
-                       init=ref_phA, rate=0.0, k=0.0, kB=K_ANG_RAD, boresch=True))
-    # phi_B = dihedral(P2, P3, L1, L2)
-    coords.append(dict(geometry="dihedral", dim="Y Y Y",
-                       groups=[gP2, gP3, gP3, gL1, gL1, gL2],
-                       init=ref_phB, rate=0.0, k=0.0, kB=K_ANG_RAD, boresch=True))
-    # phi_C = dihedral(P3, L1, L2, L3)
-    coords.append(dict(geometry="dihedral", dim="Y Y Y",
-                       groups=[gP3, gL1, gL1, gL2, gL2, gL3],
-                       init=ref_phC, rate=0.0, k=0.0, kB=K_ANG_RAD, boresch=True))
-
+    for geom, groups, init in (
+        ("angle", [gP3, gP2, gP3, gL1], ref_thA),
+        ("angle", [gL1, gP3, gL1, gL2], ref_thB),
+        ("dihedral", [gP1, gP2, gP2, gP3, gP3, gL1], ref_phA),
+        ("dihedral", [gP2, gP3, gP3, gL1, gL1, gL2], ref_phB),
+        ("dihedral", [gP3, gL1, gL1, gL2, gL2, gL3], ref_phC)):
+      coords.append(dict(geometry=geom, dim="Y Y Y", groups=groups, init=init,
+                         initB=init, rate=0.0, k=K_ANG_RAD * l0, kB=K_ANG_RAD * l1,
+                         boresch=True))
   elif family == "bound":
-    # Interface restraints introduced 0 -> full, no pulling (rate 0).
     for i, j, dist in interdis:
       g1 = gidx("a_%d" % prot1_data[i][3])
       g2 = gidx("a_%d" % prot2_data[j][3])
       coords.append(dict(geometry="distance", dim="Y Y Y", groups=[g1, g2],
-                         init=dist, rate=0.0, k=0.0, kB=k_inter))
+                         init=dist, initB=dist, rate=0.0, k=0.0, kB=k_inter, spring=True))
     coords += elastic_network_coords(gidx)
-
   elif family == "en":
     coords += elastic_network_coords(gidx)
-
   else:
     raise ValueError("unknown pull-block family %r" % family)
-
   return pull_groups, coords
-
-def write_pull_weights(legname, coords):
-  """One weight per force column integrate.py sums, for this leg.
-
-  The pull work is sum_i rate_i * integral(F_i dt). While every rate was the same
-  that factored into rate * integral(sum F), which is what integrate.py computes
-  from a single -r. Per-coordinate rates break the factorisation, so the sum has to
-  be weighted: w_i = rate_i / rate_nominal, and rate_nominal * sum(w_i F_i) is the
-  work again. The weights are ratios of displacements, so they do not depend on
-  direction -- a reverse leg retraces the same chords -- and job_fe.run keeps
-  passing the rate magnitude exactly as before.
-
-  Uniform weights reproduce the old arithmetic exactly; tests/test_pull_weights.py
-  asserts that on real data rather than by inspection."""
-  n = numinterdis + 1                       # what job_fe.run passes as -nr
-  w = [float(c.get("weight", 1.0)) for c in coords[:n]]
-  with open("pull_weights_%s.gs" % legname, "w") as f:
-    f.write("# per-coordinate pull-work weight w = rate_i / rate_nominal, one per\n"
-            "# summed force column, in column order. integrate.py -R reads this.\n")
-    for x in w:
-      f.write("%.10g\n" % x)
 
 
 def write_pull_block(filename, pull_groups, coords):
@@ -3395,12 +3412,11 @@ def write_pull_block(filename, pull_groups, coords):
       f.write("pull-coord%d-groups      = %s\n" % (ci, " ".join(str(g) for g in c["groups"])))
       f.write("pull-coord%d-start       = no\n" % ci)
       f.write("pull-coord%d-init        = %.8f\n" % (ci, c["init"]))
-      # %.10g, not %.8f: a stage rate is span/time and need not be representable
-      # in 8 decimals. 0.3 nm over 13000 ps is 2.3076923e-5, which %.8f rounds to
-      # 2.308e-5 and which then overshoots the stage's own end reference by
-      # 4e-5 nm. Small, but it puts a discontinuity at every stage boundary for
-      # no reason, and the same rounding would reach the work through the rate
-      # recorded in boresch_analytical.gs.
+      # initB only where the reference moves. It is the key of GROMACS merge
+      # request 6572; a coordinate without it has initB = init, so the blocks
+      # without a moving reference (bound, en) stay readable by any GROMACS.
+      if "%.8f" % c.get("initB", c["init"]) != "%.8f" % c["init"]:
+        f.write("pull-coord%d-initB       = %.8f\n" % (ci, c["initB"]))
       f.write("pull-coord%d-rate        = %.10g\n" % (ci, c["rate"]))
       f.write("pull-coord%d-k           = %.8f\n" % (ci, c["k"]))
       f.write("pull-coord%d-kB          = %.8f\n" % (ci, c["kB"]))
@@ -3441,199 +3457,56 @@ def set_pull_switch(filename, on):
     f.writelines(out)
 
 
-# WHICH BLOCK A LEG CARRIES is fe_protocol.legs()'s "block", checked above to be
-# one of PULL_BLOCKS for every leg, and nothing else: not the name, not the kind.
-# v1.3 chose by kind ("every stage and hold gets the unbind block"), which handed
-# the two holds inside the bound lambda schedule, holdbfwd1 and holdbrev1 at
-# lambda 0.25, the unbind block: springs at 0.75 k_inter instead of 0.25 k_inter,
-# plus the six Boresch coordinates at a quarter strength. The Hamiltonian then
-# jumped at every hold entry and exit, and in the 39 structures of the second
-# HADDOCK pass with a sound Boresch reference that switch did 6.4 (forward) and
-# 7.3 (reverse) kJ/mol of unrecorded work on average, range 0.2 to 26.9, so the
-# protocol's "holds do no work" was false exactly where dG_intro is measured.
-#
-# Unbinding / rebinding ramp, in stages with an equilibrium hold at every internal
-# boundary. WHICH stages exist and how long they are is not decided here: it comes
-# from utils/fe_protocol.py, the single definition of the cycle. This loop only
-# knows how to turn one stage description into one pull block.
-#
-# Each stage gets its own rate, DERIVED from its own mdp's nsteps*dt rather than
-# passed in, so the mdp and the rate cannot drift apart, and its own init offset,
-# because pull-coordN-start = no makes init absolute and each stage has to resume
-# where the previous one stopped.
-#
-# The holds carry rate 0 and delta-lambda 0, so they contribute no work and the
-# stage works still sum exactly to the work of the whole ramp. They exist so the
-# stages either side can be estimated separately: adding their per-cycle works
-# would rebuild the unstaged distribution and gain nothing. Unlike the unbound
-# hold below, the internal holds KEEP their interface coordinates, because at
-# lambda < 1 the force constant is still (1 - lambda) of full and they are doing
-# real work holding the partly separated interface.
-report_ref_floor()
-stage_rates = {}
-# The FIRST stage's mdp and u_from, for the GROMACS readback below. It finds the
-# six Boresch coordinates in that mdp by their groups (written_boresch). The
-# readback once took the last six columns, which is only the right answer when the
-# elastic network is empty: build_coords emits interface coords, then the Boresch
-# distance, then the elastic network, then the five angles and dihedrals, and with
-# a network it compared the Boresch r against a network pair distance and aborted
-# a setup that was in fact correct.
-first_stage_mdp, first_stage_u = None, 0.0
+def set_lambdas(filename, lambdas):
+  """Write a ladder into an HREMD mdp: its restraint-lambdas line, keeping the
+  comment the template put after it. job_fe.run sets each replica's
+  init-lambda-state."""
+  out, seen = [], False
+  for line in open(filename):
+    key = line.split(";")[0].split("=")[0].strip().lower().replace("_", "-")
+    if key == "restraint-lambdas":
+      line = "restraint-lambdas        = %s\n" % " ".join("%.6f" % x for x in lambdas)
+      seen = True
+    out.append(line)
+  if not seen:
+    abort("LEG_MDP_MISSING",
+          "%s has no restraint-lambdas line to write the ladder into; regenerate the "
+          "templates with utils/make_fe_mdps.py" % filename)
+  with open(filename, "w") as f:
+    f.writelines(out)
+
+
+# WHICH BLOCK A LEG CARRIES is its kind in fe_protocol.legs(): the bound leg the
+# bound block, each ramp stage its own stage block, which its seeding pull carries
+# too (the seed sweeps the stage's lambda 0 -> 1, so it passes through exactly the
+# states of the stage's ladder). seed_eq_fe.mdp runs at lambda = 0 of stage A and
+# carries stage A's block. npt_eq_fe.mdp carries the network alone, the l = 0 state
+# of the bound leg; a structure without network pairs gets pull = no there.
+BLOCKS = {"bound": build_coords("bound"), "en": build_coords("en")}
 for _leg in P.legs():
-  if _leg["block"] != "unbind":
-    continue
-  _name, _u0, _u1 = _leg["mdp"], _leg["u_from"], _leg["u_to"]
-  _ps = leg_ps(_name)
-  if _ps is None:
-    abort("STAGE_MDP_MISSING",
-          "cannot read nsteps/dt from %s, so its pull rate is undefined" % _name)
-  _dir = "fwd" if _u1 >= _u0 else "rev"
-  _pg, _co = build_coords("unbind", _dir, u_from=_u0, u_to=_u1, ps=_ps)
-  if _leg["kind"] == "hold" and _u0 >= P.PULL_DIST:
-    # The HOLD at the far end drops its interface coordinates and keeps the six
-    # Boresch coordinates and the elastic network; see the long note below. Every
-    # other hold keeps everything. The kind test is load-bearing: the first
-    # reverse stage also starts at u = PULL_DIST, and stripping its interface
-    # coordinates would leave it pulling nothing at rate zero.
-    _co = [c for c in _co if c.get("boresch") or c.get("en")]
-    for c in _co:
-      c["rate"] = 0.0
-  write_pull_block(_name, _pg, _co)
-  # The per-coordinate weights integrate.py needs for this leg, one line per
-  # summed force column, in the order the columns appear. Written per stage
-  # because the chords differ per stage, and only for stages: a hold does no work,
-  # writes no pull-force file and is never integrated, and the far-end hold has
-  # dropped its interface coordinates entirely, so a weights file for it would
-  # carry a length that disagrees with -nr and abort the day something did read it.
-  if _leg["kind"] == "stage":
-    write_pull_weights(_leg["name"], _co)
-  if _leg["kind"] == "stage" and first_stage_mdp is None:
-    first_stage_mdp, first_stage_u = _name, _u0
-  stage_rates[_leg["name"]] = 0.0 if _u1 == _u0 else (_u1 - _u0) / _ps
-
-# Bound-state restraint block, for every leg whose block is "bound": the bound
-# sub-legs and the holds between them. The block is identical for all of them,
-# interface coords at k = 0 -> kB = k_inter, rate 0, the elastic network, no
-# Boresch, because only init-lambda and delta-lambda distinguish them, and those
-# come from make_fe_mdps.py. A hold thus sits at its lambda of the SAME
-# Hamiltonian as the sub-legs either side, 0.25 k_inter at lambda 0.25, and the
-# switch into and out of it does no work. So this loops over whatever fe_protocol
-# declares rather than naming files, and a reshaping of BOUND needs no edit here.
-pg_bound, co_bound = build_coords("bound", "fwd")
-for _leg in P.legs():
-  if _leg["block"] != "bound":
-    continue
-  if _leg["u_from"] != _leg["u_to"]:
-    abort("PROTOCOL_BLOCK_INVALID",
-          "%s carries the bound block but moves u %g -> %g; the bound block has "
-          "no moving coordinate" % (_leg["name"], _leg["u_from"], _leg["u_to"]))
-  write_pull_block(_leg["mdp"], pg_bound, co_bound)
-  if _leg["kind"] in ("stage", "hold"):
-    stage_rates[_leg["name"]] = 0.0
-
-# Each stage's rate is recorded next to the geometry, for the same reason the
-# single rate always was: integrate.py turns the time integral of the pull force
-# into work by multiplying by the rate, so a stage integrated at another stage's
-# rate is silently rescaled. With one rate that could have been a constant; with
-# one per stage it cannot. Appended rather than written above because the rates
-# are only known once each stage's mdp has been read.
-with open("boresch_analytical.gs", "a") as f:
-  f.write("u_boundaries          %s\n"
-          % " ".join("%.4f" % b for b in P.boundaries()))
-  for _leg in P.legs():
-    if _leg["kind"] not in ("stage", "hold"):
-      continue
-    f.write("stage_rate_nm_ps  %-20s %.10g  # u %.2f -> %.2f over %g ps\n"
-            % (_leg["name"], stage_rates[_leg["name"]],
-               _leg["u_from"], _leg["u_to"], leg_ps(_leg["mdp"]) or 0.0))
-
-# Hold leg at the unbound restrained state (lambda = 1): the six Boresch
-# coordinates and the elastic network, with zero rate, and no interface
-# coordinates. job_fe.run pins init-lambda = 1, delta-lambda = 0.
-#
-# THE ELASTIC NETWORK STAYS, because the hold must sample the lambda = 1
-# Hamiltonian of the stages on either side of it, and the network is part of that
-# Hamiltonian at every lambda (k = kB = enk). Until v1.5 the strip below kept only
-# the Boresch coordinates and so dropped the network together with the springs,
-# with nothing in this note to justify it. Over 5 ns the network pairs then
-# drifted, and at t = 0 of bindrevI the network came back at full strength
-# with a median 153 kJ/mol of strain (median over 39 structures of the second
-# HADDOCK pass, per-structure medians 7 to 918; 32 of 718 cycles above 1000),
-# where the network sits at 40-52 kJ/mol whenever it stays on. That is unrecorded
-# work on the first state of the reverse ramp, the one the Crooks analysis takes
-# as equilibrium. The network's pairs are intra-partner CA pairs at 0.4-0.9 nm held
-# at 250 kJ/mol/nm^2, so they cannot approach the 0.49 * box limit that is the
-# reason the interface coordinates go.
-#
-# The interface coordinates are deliberately left out. At lambda = 1 their force
-# constant is kB = 0, so they restrain nothing, but GROMACS still evaluates every
-# pull coordinate and aborts if any pair of its groups exceeds 0.49 * box:
-#
-#   Fatal error: Distance between pull groups 73 and 75 (3.772877 nm) is larger
-#   than 0.49 times the box size (3.770459).
-#
-# Once the partners separate the interface surfaces relax apart, and with several
-# hundred inert pairs one of them eventually crosses that limit: 8 of 14 holds
-# died this way. The check has nothing to do with the physics of the hold, since
-# no force is computed from those coordinates. Dropping them removes the failure
-# mode outright rather than making it rarer, and the hold gets cheaper as a
-# bonus. Verified that grompp accepts the reduced pull setup from the unbinding
-# leg's checkpoint, that mdrun runs on it, and that the rebinding leg still
-# grompps from the hold's checkpoint with the full block restored.
-#
-# Sharpening the mechanism, because it reads as if a restraint were removed. Their
-# force constant is already kB = 0 at lambda = 1, so they restrained nothing here
-# either way; what the hold loses is only the CHECK. The interface surfaces keep
-# relaxing apart for the full 5 ns, and the rebinding leg grompps from this leg's
-# checkpoint with the full block restored, so whatever they drifted to is what
-# bindrev is checked against at t = 0. Measured over 8 cycles on 2KTF: bindfwd
-# peaks at 2.40-3.07 nm (always at its end), the hold runs on unchecked to
-# 2.88-3.88 nm, and bindrev starts at 2.41-3.56 nm against a 4.045 nm limit before
-# decaying within 400 ps. The first frame of bindrev, not the unbinding leg, is
-# what the box padding in job_fe.run has to cover.
-#
-# Do not "fix" this by tethering the dropped pairs during the hold. A flat-bottom
-# tether present only in nptrev is absent from the lambda = 1 Hamiltonian of the
-# stages either side of it, so it would bias the starting distribution handed to
-# the reverse leg, which is the equilibrium end state the Crooks analysis assumes.
-# The same argument is why the elastic network stays: what nptrev samples must be
-# H(lambda = 1), and dropping the springs changes nothing in it (k = 0 there)
-# while dropping the network did.
-#
-# The block itself is written by the loop above, which drops the interface
-# coordinates from whichever hold sits at u = PULL_DIST.
-
-# THE BOUND-STATE NPT CARRIES THE ELASTIC NETWORK. npt_c is the 20 ns equilibration
-# every cycle runs before boundfwd1, so its end is the start of the forward bound
-# leg, and the Crooks analysis takes that start as drawn from H(lambda = 0) of the
-# bound family: interface springs at k = 0, i.e. absent, plus the network at full
-# strength. Until v1.5 npt_c ran the npt_fe template with no pull code at all, so
-# the network was off for 20 ns and switched on at t = 0 of boundfwd1, unrecorded:
-# a median 299 kJ/mol over the 39 structures with a network in the second HADDOCK
-# pass (per-structure medians 9 to 5569, single cycles up to 33,549), relaxing to
-# 60 by the end of boundfwd1. Worse, the network pairs drifted freely, and in 20 of
-# 920 cycles one drifted beyond 0.49 box, so the boundfwd1 grompp refused the
-# network coordinate and the cycle was lost (1RLB 7, 1OPH 6, 1H1V 2, 1HE8 2, 1AK4,
-# 1IQD, 1T6B).
-#
-# EXACTLY the network the legs carry (elastic_network_coords, the same pairs and
-# references), k = kB = enk, rate 0. npt_c_fe.mdp has no free-energy block, so
-# GROMACS uses k, which is why kB is the same number. A structure without a
-# network gets pull = no, which leaves npt_c exactly the npt_fe physics. The probe
-# NPT (npt_init_fe.mdp) stays without it: the network is built from the probe.
-#
-# What this holds is each network BODY (see PART 2), not each partner: two bodies
-# of one partner that no network pair or disulfide joins stay as free to drift
-# apart in npt_c as before, and the setup log says how many each partner has.
-pg_en, co_en = build_coords("en", "fwd")
-set_pull_switch(NPT_C_MDP, bool(co_en))
+  if _leg["kind"] == "bound":
+    _pg, _co = BLOCKS["bound"]
+  else:
+    _pg, _co = BLOCKS[_leg["name"]] = build_coords("stage", _leg)
+    write_pull_block(_leg["seed_mdp"], _pg, _co)
+  write_pull_block(_leg["mdp"], _pg, _co)
+  set_lambdas(_leg["mdp"], SCHED[_leg["name"]]["lambdas"])
+write_pull_block(SEED_EQ_MDP, *BLOCKS[P.stage_legs()[0]["name"]])
+pg_en, co_en = BLOCKS["en"]
+set_pull_switch(NPT_EQ_MDP, bool(co_en))
 if co_en:
-  write_pull_block(NPT_C_MDP, pg_en, co_en)
-sys.stderr.write("make_boresch: %s carries %s\n"
-                 % (NPT_C_MDP, "the elastic network, %d coordinates at k = kB = "
-                    "%g kJ/mol/nm^2" % (len(co_en), enk) if co_en else
-                    "no pull code (pull = no): this structure has no elastic "
-                    "network"))
+  write_pull_block(NPT_EQ_MDP, pg_en, co_en)
+_nmov = sum(1 for c in BLOCKS[P.stage_legs()[0]["name"]][1]
+            if "%.8f" % c.get("initB", c["init"]) != "%.8f" % c["init"])
+sys.stderr.write("make_boresch: bound block %d coordinates (%d springs at k 0 -> %.4f, the "
+                 "network); %d stage blocks of %d coordinates each, %d of them with a moving "
+                 "reference in stage A; %s\n"
+                 % (len(BLOCKS["bound"][1]), numinterdis, k_inter, len(P.stage_legs()),
+                    len(BLOCKS[P.stage_legs()[0]["name"]][1]), _nmov,
+                    "%s carries the elastic network, %d coordinates at k = kB = %g "
+                    "kJ/mol/nm^2" % (NPT_EQ_MDP, len(co_en), enk) if co_en else
+                    "%s has no pull code (pull = no): this structure has no elastic "
+                    "network" % NPT_EQ_MDP))
 
 
 #======================================================
@@ -3645,19 +3518,18 @@ sys.stderr.write("make_boresch: %s carries %s\n"
 # cost days of GPU time, because a mirror-image phi reference is not visibly
 # wrong anywhere. It only shows up as strain once mdrun starts.
 #
-# So two things are read back. Every leg's mdp, as text: each Boresch coordinate,
+# So two things are read back. Every stage's mdp, as text: each Boresch coordinate,
 # found by its geometry and its bor_ groups, must carry the reference this setup
-# computed (r displaced by the leg's u_from), the leg's rate and the full force
-# constant as kB; a bound leg and npt_c_fe.mdp must carry none. Then the forward
-# block through GROMACS: grompp it at nsteps = 0 against the structure the
-# references were measured from, run zero steps, and take from pullx both what
-# GROMACS measures and the reference it read from the mdp. This catches sign
-# conventions, group ordering, unit errors and index drift, for about 6 s per
-# setup.
+# computed at both ends of the stage (init and initB; r displaced by u_from and
+# u_to), rate 0 and the force constants of the stage's two ends; the bound leg and
+# npt_eq_fe.mdp must carry none. Then stage A's block through GROMACS: grompp it at
+# nsteps = 0 against the structure the references were measured from, run zero
+# steps, and take from pullx both what GROMACS measures and the reference it read
+# from the mdp. This catches sign conventions, group ordering, unit errors and index
+# drift, for about 6 s per setup.
 #
-# The FORWARD block, not the hold: bindrev_fe and nptrev_fe carry
-# init = ref_r + pull_dist, so on the bound reference their distance coordinate
-# legitimately differs from its init by pull_dist and the check would misfire.
+# Stage A, not a later stage: its init IS the bound reference (u_from = 0), while a
+# later stage's distance coordinate legitimately sits u_from away from it.
 #======================================================
 
 CHECK_TOL_DEG = 0.5     # 0.19 sigma at K_ANG_RAD; mass repartitioning alone is 0.96
@@ -3681,10 +3553,10 @@ BORESCH_SIGNATURES = {
 }
 
 
-def written_boresch(path):
-  """The Boresch coordinates an mdp carries, read from its text: ({key:
-  (coordinate number, init, rate, k, kB)}, [what is wrong]). Wrong is a bor_ group
-  in a coordinate of no Boresch shape, or a Boresch coordinate written twice."""
+def written_boresch_coords(path):
+  """The Boresch coordinates an mdp carries, read from its text: ([(key, coordinate
+  number, init, rate, k, kB, initB)], [what is wrong]); initB is init where the
+  file has none. Wrong is a bor_ group in a coordinate of no Boresch shape."""
   kv = {}
   for line in open(path):
     s = line.split(";")[0]
@@ -3693,55 +3565,90 @@ def written_boresch(path):
       kv[k.lower().replace("_", "-")] = v
   name = {i: kv.get("pull-group%d-name" % i)
           for i in range(1, int(kv.get("pull-ngroups") or 0) + 1)}
-  out, bad = {}, []
+  out, bad = [], []
   for c in range(1, int(kv.get("pull-ncoords") or 0) + 1):
     groups = tuple(name.get(int(g)) or "?" for g in kv.get("pull-coord%d-groups" % c, "").split())
     if not any(g.startswith("bor_") for g in groups):
       continue
     geom = kv.get("pull-coord%d-geometry" % c)
     key = BORESCH_SIGNATURES.get((geom, groups))
-    if key is None or key in out:
+    if key is None:
       bad.append("pull-coord%d (%s %s)" % (c, geom, " ".join(groups)))
       continue
-    out[key] = (c,) + tuple(float(kv["pull-coord%d-%s" % (c, f)])
-                            for f in ("init", "rate", "k", "kb"))
+    out.append((key, c) + tuple(float(kv["pull-coord%d-%s" % (c, f)])
+                                for f in ("init", "rate", "k", "kb"))
+               + (float(kv.get("pull-coord%d-initb" % c, kv["pull-coord%d-init" % c])),))
   return out, bad
 
 
+def written_boresch(path):
+  """({key: (coordinate number, init, rate, k, kB, initB)}, [what is wrong]) for an
+  mdp that must carry each Boresch coordinate once (a stage block)."""
+  got, bad = written_boresch_coords(path)
+  out = {}
+  for key, *rest in got:
+    if key in out:
+      bad.append("%s written twice (pull-coord%d)" % (BORESCH_NAMES[key], rest[0]))
+    out[key] = tuple(rest)
+  return out, bad
+
+
+def stage_boresch_want(ref, leg):
+  """{key: (init, initB, k, kB)} a stage block must carry for each Boresch
+  coordinate, from ref, the references this setup computed (keyed like SNAP_REF)."""
+  out = {}
+  for key in BORESCH_KEYS:
+    K = K_R if key == "r" else K_ANG_RAD
+    a = ref[key] + (leg["u_from"] if key == "r" else 0.0)
+    b = ref[key] + (leg["u_to"] if key == "r" else 0.0)
+    out[key] = (a, b, K * leg["lam_from"], K * leg["lam_to"])
+  return out
+
+
 def check_written_legs(ref):
-  """Every leg's Boresch coordinates as its mdp carries them, against ref, the
-  references this setup computed (keyed like SNAP_REF). Returns what disagrees."""
+  """Every restraint-carrying mdp's Boresch coordinates as its text carries them,
+  against ref, the references this setup computed (keyed like SNAP_REF). Returns
+  what disagrees.
+
+    stage blocks (hremd_unbind<X>, seed_unbind<X>, seed_eq_fe = stage A): each
+      coordinate once, init and initB its reference at u_from and u_to (only r
+      moves), rate 0, k and kB the stage's ends, lambda K
+    hremd_bound.mdp and npt_eq_fe.mdp: no Boresch coordinate"""
   bad = []
-  for leg in P.legs():
-    got, odd = written_boresch(leg["mdp"])
-    bad += ["%s: %s" % (leg["mdp"], o) for o in odd]
-    if leg["block"] != "unbind":
-      if got:
-        bad.append("%s carries %s, but a %s leg has no Boresch coordinate"
-                   % (leg["mdp"], "/".join(BORESCH_NAMES[k] for k in got), leg["block"]))
-      continue
-    lacks = [BORESCH_NAMES[k] for k in BORESCH_KEYS if k not in got]
-    if lacks:
-      bad.append("%s lacks %s" % (leg["mdp"], "/".join(lacks)))
-      continue
+  def near(a, b, tol=1e-6):
+    return abs(a - b) <= tol
+  todo = []
+  for l in P.stage_legs():
+    todo += [(l["mdp"], l), (l["seed_mdp"], l)]
+  todo.append((SEED_EQ_MDP, P.stage_legs()[0]))
+  for mdp, leg in todo:
+    got, odd = written_boresch_coords(mdp)
+    bad += ["%s: %s" % (mdp, o) for o in odd]
+    by = {}
+    for key, c, init, rate, k, kB, initB in got:
+      by.setdefault(key, []).append((c, init, rate, k, kB, initB))
+    want = stage_boresch_want(ref, leg)
     for key in BORESCH_KEYS:
-      c, init, rate, k, kB = got[key]
-      want = ref[key] + (leg["u_from"] if key == "r" else 0.0)
-      want_rate = stage_rates[leg["name"]] if key == "r" else 0.0
-      want_kB = K_R if key == "r" else K_ANG_RAD
-      if abs(init - want) > 1e-7:
-        bad.append("%s pull-coord%d (%s): init %.8f, the reference is %.8f"
-                   % (leg["mdp"], c, BORESCH_NAMES[key], init, want))
-      if abs(rate - want_rate) > 1e-8 * abs(want_rate) + 1e-15:
-        bad.append("%s pull-coord%d (%s): rate %.10g, the leg's is %.10g"
-                   % (leg["mdp"], c, BORESCH_NAMES[key], rate, want_rate))
-      if k != 0.0 or abs(kB - want_kB) > 1e-6:
-        bad.append("%s pull-coord%d (%s): k %g -> kB %g, not 0 -> %g"
-                   % (leg["mdp"], c, BORESCH_NAMES[key], k, kB, want_kB))
-  got, odd = written_boresch(NPT_C_MDP)
-  if got or odd:
-    bad.append("%s carries Boresch coordinates; it must carry the network only"
-               % NPT_C_MDP)
+      have = by.get(key, [])
+      if len(have) != 1:
+        bad.append("%s carries %s %d time(s), a stage block once"
+                   % (mdp, BORESCH_NAMES[key], len(have)))
+        continue
+      (c, init, rate, k, kB, initB), (wi, wiB, wk, wkB) = have[0], want[key]
+      if not (near(init, wi, 1e-7) and near(initB, wiB, 1e-7)):
+        bad.append("%s pull-coord%d (%s): init %.8f -> initB %.8f, the references are "
+                   "%.8f -> %.8f" % (mdp, c, BORESCH_NAMES[key], init, initB, wi, wiB))
+      if rate != 0.0:
+        bad.append("%s pull-coord%d (%s): rate %.10g, every fe-2.0 coordinate has 0"
+                   % (mdp, c, BORESCH_NAMES[key], rate))
+      if not (near(k, wk) and near(kB, wkB)):
+        bad.append("%s pull-coord%d (%s): k %g -> kB %g, not %g -> %g"
+                   % (mdp, c, BORESCH_NAMES[key], k, kB, wk, wkB))
+  for mdp in (P.leg("bound")["mdp"], NPT_EQ_MDP):
+    got, odd = written_boresch_coords(mdp)
+    if got or odd:
+      bad.append("%s carries Boresch coordinates; it must carry the springs and the "
+                 "network only" % mdp)
   return bad
 
 
@@ -3808,11 +3715,18 @@ def verify_pull_block(mdp):
     with open(probe, "w") as f:
       for line in open(mdp):
         k = line.split("=")[0].strip()
+        # initB needs free-energy = yes, which this probe turns off: GROMACS then
+        # reads the A state, init, which is what is compared below.
+        if re.match(r"pull-coord\d+-initB$", k):
+          continue
         # pull-print-com1/2 are the obsolete spellings; grompp refuses a file
         # carrying both those and the modern pull-print-com that we append.
-        if k in ("nsteps", "pull-nstxout", "nstxout-compressed", "nstlog",
-                 "nstenergy", "continuation", "gen_vel", "free-energy",
-                 "init-lambda", "delta-lambda", "nstdhdl",
+        if k in ("nsteps", "pull-nstxout", "nstxout-compressed", "compressed-x-grps",
+                 "nstlog", "nstenergy", "continuation", "gen_vel", "gen_temp",
+                 "gen_seed", "free-energy", "init-lambda", "delta-lambda",
+                 "init-lambda-state", "restraint-lambdas", "calc-lambda-neighbors",
+                 "dhdl-derivatives", "dhdl-print-energy", "separate-dhdl-file",
+                 "sc-alpha", "nstdhdl",
                  "pull-print-com", "pull-print-com1", "pull-print-com2",
                  "pull-print-ref-value"):
           continue
@@ -3832,10 +3746,13 @@ def verify_pull_block(mdp):
       sys.stderr.write("make_boresch: pull readback grompp failed:\n%s\n"
                        % r.stderr[-2000:])
       return False
-    r = subprocess.run(["gmx", "mdrun", "-s", tpr, "-nt", "1", "-nb", "cpu",
-                        "-deffnm", os.path.join(work, "probe")],
-                       capture_output=True, text=True)
+    # -px named outright: with -deffnm alone GROMACS 2026 writes pullx to
+    # probe.xvg, the name it also gives dhdl, so the file is never where a
+    # default would put it.
     xvg = os.path.join(work, "probe_pullx.xvg")
+    r = subprocess.run(["gmx", "mdrun", "-s", tpr, "-nt", "1", "-nb", "cpu",
+                        "-deffnm", os.path.join(work, "probe"), "-px", xvg],
+                       capture_output=True, text=True)
     if r.returncode != 0 or not os.path.isfile(xvg):
       sys.stderr.write("make_boresch: pull readback mdrun failed:\n%s\n"
                        % r.stderr[-2000:])
@@ -3913,9 +3830,11 @@ if _problems:
         "the leg mdps do not carry the Boresch references this setup computed: %s%s"
         % ("; ".join(_problems[:6]),
            "; and %d more" % (len(_problems) - 6) if len(_problems) > 6 else ""))
-sys.stderr.write("make_boresch: every leg mdp carries the computed Boresch "
-                 "references (read back from %d mdps)\n"
-                 % (len({l["mdp"] for l in P.legs()}) + 1))
+sys.stderr.write("make_boresch: every restraint mdp carries the computed Boresch "
+                 "references (read back from %d mdps)\n" % (2 * len(P.stage_legs()) + 3))
+# Stage A's block is the one whose inits ARE the bound references, so it is what
+# GROMACS is asked to re-measure on -f.
+first_stage_mdp = P.stage_legs()[0]["mdp"]
 _read = verify_pull_block(first_stage_mdp)
 if _read is False:
   abort("PULL_READBACK_FAILED",
@@ -3929,7 +3848,7 @@ elif _read is not None:
           "%s of %s" % (_cols, first_stage_mdp))
   got = [_read[c][0] for c in _cols]
   carried = [_read[c][1] for c in _cols]
-  _first = dict(_intended, r=ref_r + first_stage_u)
+  _first = dict(_intended)
   _lines, _conv, _init, _pose = readback_verdict(got, carried, SNAP_REF, _first)
   for _ln in _lines:
     sys.stderr.write(_ln)
@@ -3950,8 +3869,6 @@ elif _read is not None:
           "replaced them, so do not run on this setup" % (args.input, "; ".join(_pose)))
 
 #======================================================
-# Output: number of moving pull coords whose forces feed the pull integrator.
-# Interface restraints (numinterdis) + the single Boresch distance coord = +1.
-# (Elastic network and Boresch angles/dihedrals have rate 0 -> no pull work.)
+# Output: the number of interface springs, which job_fe.run keeps as numpertres.gs.
 #======================================================
-print(numinterdis + 1)
+print(numinterdis)

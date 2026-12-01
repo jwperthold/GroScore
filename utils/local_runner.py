@@ -21,6 +21,24 @@
 #     failed, reads the failure status and exits cleanly, rather than hanging.
 #   * The runner is detached from the launching terminal (own session, output to
 #     a log file), so closing the shell does not kill the simulations.
+#   * A job may occupy SEVERAL slots ("slots": n). GroScore-FE's replica-exchange
+#     legs are one MPI job with a rank per lambda state, and each rank is as much
+#     load as a single-rank job, so a leg of 42 states counts as 42 slots. A job
+#     larger than the whole pool runs alone, once nothing else runs. A job with
+#     "gpu_all" sees every GPU of the run (GROSCORE_GPU_IDS), across which mdrun
+#     spreads its ranks itself.
+#   * CPU threads of a leg ("gpu_all"). The runner keeps a budget of the machine's
+#     CPU threads (those this process may run on; "cpu_threads" in the job file
+#     overrides). Every other job counts its "threads" against it. A leg of n ranks
+#     is granted as many of the free threads as it can use, at most LEG_MAX_NTOMP
+#     per rank, less one thread per rank of each job that is ready now and would
+#     fit into the slots left over, so the first leg does not take the threads its
+#     neighbours need. The grant goes to the job as GROSCORE_LEG_THREADS, and
+#     job_fe.run gives each rank floor(grant / ranks) OpenMP threads, between 1 and
+#     4. A leg starts only when at least one thread per rank is free, unless
+#     nothing else runs: only a leg with more ranks than the CPU has threads
+#     oversubscribes it, at one thread per rank. Other jobs are counted but never
+#     held back by the budget, so the classic engine runs as before.
 
 import argparse, glob, json, os, shutil, signal, subprocess, sys, tarfile, threading, time
 
@@ -28,6 +46,16 @@ PID_FILE    = "local_runner.pid"
 JOB_FILE    = "local_jobs.json"
 LOG_FILE    = "local_runner.log"
 STATUS_FILE = "local_status.gs"
+LEG_MAX_NTOMP = 4          # OpenMP threads per rank of a leg, at most (job_fe.run caps the same)
+
+#------------------------------------------------------
+
+def cpu_threads():
+  """CPU threads this process may run on (its affinity set, else every CPU)."""
+  try:
+    return len(os.sched_getaffinity(0))
+  except (AttributeError, OSError):
+    return os.cpu_count() or 1
 
 #------------------------------------------------------
 
@@ -76,8 +104,9 @@ def launch_local(jobs, ngpus, jobs_per_gpu, threads_per_job, rundir="."):
     print("Wait for it to finish, or stop it with 'kill %d', before resubmitting." % alive)
     return False
 
-  slots = len(jobs) if jobs_per_gpu <= 0 else ngpus * jobs_per_gpu
-  slots = max(1, min(slots, len(jobs)))
+  weight = sum(max(1, int(j.get("slots", 1))) for j in jobs)
+  slots = weight if jobs_per_gpu <= 0 else ngpus * jobs_per_gpu
+  slots = max(1, min(slots, weight))
 
   available = detected_gpus()
   if available is not None and ngpus > available:
@@ -109,37 +138,39 @@ def launch_local(jobs, ngpus, jobs_per_gpu, threads_per_job, rundir="."):
     return False
   log.close()
 
+  legs = any(j.get("gpu_all") for j in jobs)
   print("Started local runner (pid %d): %d job(s) over %d GPU(s), %d concurrent, "
-        "%d thread(s) each." % (proc.pid, len(jobs), ngpus, slots, threads_per_job))
+        "%d thread(s) each%s." % (proc.pid, len(jobs), ngpus, slots, threads_per_job,
+                                  ", legs sharing the %d CPU threads (at most %d per rank)"
+                                  % (cpu_threads(), LEG_MAX_NTOMP) if legs else ""))
   print("Progress: %s and %s" % (LOG_FILE, STATUS_FILE))
   return True
 
 #------------------------------------------------------
 
-def incomplete_cycles(rundir=".", resultsdir="results_fe.d"):
-  """[(struct_id, cycle), ...] whose row exists but has a non-numeric work.
-
-  Mirrors the completeness rule job_fe.run uses to decide whether to write a
-  .done marker: every field from the third to the second-last is a work and must
-  be numeric. The LAST field is the rebinding RMSD, which is diagnostic only, so a
-  cycle whose RMSD could not be computed is still a valid result.
-
-  The range is derived rather than written out. It was `f[2:8]`, which matched the
-  9-field row it was written for and then silently stopped covering the last four
-  works when the unbinding ramp was split and the row grew to 13: a cycle that
-  lost its whole rebinding stage A looked complete here and was never queued for
-  repair. Deriving it means the next change to the row width cannot reintroduce
-  that. Rows narrower than the pre-split minimum are ignored as unparseable."""
+def incomplete_legs(rundir=".", resultsdir="results_fe.d"):
+  """[(struct_id, "r<R> <leg>"), ...] of GroScore-FE leg results that were estimated
+  from a shorter record than the leg was run for (fe_analysis.py's complete = 0,
+  or its free energy not a number). The per-state tables (*_states.gs) are not
+  leg results and are skipped."""
   out = []
   for path in sorted(glob.glob(os.path.join(rundir, resultsdir, "*.gs"))):
+    if path.endswith("_states.gs"):
+      continue
+    head = None
     try:
       for line in open(path):
-        f = line.split()
-        if len(f) < 8 or line.lstrip().startswith("#"):
+        if line.startswith("#"):
+          tok = line[1:].split()
+          if tok[:3] == ["ID", "repeat", "leg"]:
+            head = tok
           continue
-        works = f[2:-1]
-        if any(w.lower() == "nan" for w in works):
-          out.append((f[0], f[1]))
+        f = line.split()
+        if not head or len(f) != len(head):
+          continue
+        row = dict(zip(head, f))
+        if row.get("complete") == "0" or row.get("dG_mbar", "nan").lower() == "nan":
+          out.append((row["ID"], "r%s %s" % (row["repeat"], row["leg"])))
     except OSError:
       pass
   return out
@@ -164,17 +195,14 @@ def print_local_status(rundir="."):
         % (state, st.get("done", "?"), st.get("total", "?"), st.get("running", "?"),
            st.get("pending", "?"), st.get("failed", "?")))
 
-  # "done" only means the process exited 0. A cycle whose legs died partway still
-  # writes its row -- with NaN works -- so it can be repaired without re-running
-  # the MD, and that row is invisible in the counts above. Surface it here, or the
-  # only symptom is Ncycles quietly lagging the done count.
-  partial = incomplete_cycles(rundir)
+  # "done" only means the process exited 0. A leg estimated from a short record is
+  # invisible in the counts above; surface it here.
+  partial = incomplete_legs(rundir)
   if partial:
-    shown = ", ".join("%s c%s" % (sid, c) for sid, c in partial[:6])
+    shown = ", ".join("%s %s" % (sid, c) for sid, c in partial[:6])
     more = "" if len(partial) <= 6 else ", +%d more" % (len(partial) - 6)
-    print("             %d finished cycle%s wrote an incomplete result (%s%s);"
+    print("             %d leg result%s from an incomplete record (%s%s)."
           % (len(partial), "" if len(partial) == 1 else "s", shown, more))
-    print("             they are queued for repair on the next run.")
 
 #------------------------------------------------------
 
@@ -188,6 +216,9 @@ class Job:
   env:     extra environment variables
   archive: tarball to unpack if `dir` does not exist
   log:     file inside `dir` that receives stdout/stderr
+  slots:   how many worker slots the job occupies (default 1)
+  gpu_all: give the job every GPU of the run (GROSCORE_GPU_IDS) as well, and a
+           grant of CPU threads (GROSCORE_LEG_THREADS) for its `slots` ranks
   """
 
   def __init__(self, spec):
@@ -198,6 +229,9 @@ class Job:
     self.env     = dict(spec.get("env", {}))
     self.archive = spec.get("archive")
     self.log     = spec.get("log", "local_%s.out" % spec["name"])
+    self.weight  = max(1, int(spec.get("slots", 1)))
+    self.gpu_all = bool(spec.get("gpu_all", False))
+    self.grant   = 0                          # CPU threads counted against the budget
     self.state   = "pending"
     self.rc      = None
     self.gpu     = None
@@ -211,11 +245,14 @@ class Runner:
     self.ngpus   = max(1, int(spec.get("ngpus", 1)))
     self.slots   = max(1, int(spec.get("slots", 1)))
     self.threads = max(1, int(spec.get("threads", 1)))
+    self.cpus    = max(1, int(spec.get("cpu_threads") or cpu_threads()))
+    self.tused   = 0                          # CPU threads granted to running jobs
     self.rundir  = rundir
     self.cond    = threading.Condition()      # guards job states, running, procs
     self.extract = threading.Lock()           # one tarball unpacked at a time
     self.status  = threading.Lock()           # one writer of the status file
     self.running = 0
+    self.used    = 0                          # slots occupied by running jobs
     self.stopping = False
     self.procs   = {}
     self.started = time.time()
@@ -242,15 +279,50 @@ class Runner:
     if state in ("done", "failed", "skipped"):
       self.fin.add(job.name)
 
+  def _fits(self, job):
+    """Whether job's slots are free now; one larger than the pool runs alone. A leg
+    also needs one free CPU thread per rank, unless nothing else runs."""
+    if not (self.used == 0 or self.used + min(job.weight, self.slots) <= self.slots):
+      return False
+    return not job.gpu_all or self.running == 0 or self.cpus - self.tused >= job.weight
+
+  def _ready_need(self, room):
+    """CPU threads (one per rank, or a job's "threads") of the pending jobs that are
+    ready now and fit, in queue order, into `room` free slots. Caller holds cond."""
+    need = 0
+    for i in range(self.cursor, len(self.jobs)):
+      if room <= 0:
+        break
+      j = self.jobs[i]
+      if j.state != "pending" or not all(d in self.fin for d in j.deps):
+        continue
+      w = min(j.weight, self.slots)
+      if w <= room:
+        room -= w
+        need += j.weight if j.gpu_all else self.threads
+    return need
+
+  def _grant(self, job):
+    """CPU threads to count for a job about to start (see the header). Called with
+    the job already running and before its slots are counted. Caller holds cond."""
+    if not job.gpu_all:
+      return self.threads
+    n, free = job.weight, self.cpus - self.tused
+    if free < n:                  # nothing else runs (_fits): more ranks than threads
+      return max(1, free)
+    keep = self._ready_need(self.slots - self.used - min(n, self.slots))
+    return min(LEG_MAX_NTOMP * n, max(n, free - keep))
+
   def _next_runnable(self):
-    """First pending job whose dependencies have all finished. Caller holds cond."""
+    """First pending job whose dependencies have all finished and whose slots are
+    free. Caller holds cond."""
     # Jobs only ever leave "pending", so everything below the cursor can be skipped
     # for good; the scan past it is only long while dependencies block the queue.
     while self.cursor < len(self.jobs) and self.jobs[self.cursor].state != "pending":
       self.cursor += 1
     for i in range(self.cursor, len(self.jobs)):
       job = self.jobs[i]
-      if job.state == "pending" and all(d in self.fin for d in job.deps):
+      if job.state == "pending" and all(d in self.fin for d in job.deps) and self._fits(job):
         return job
     return None
 
@@ -316,6 +388,11 @@ class Runner:
     env = dict(os.environ)
     env["GROSCORE_GPU_ID"] = str(gpu)      # -> gmx mdrun -gpu_id in job.run
     env["GROSCORE_NT"]     = str(self.threads)
+    if job.gpu_all:
+      # Every GPU of the run, for the ranks of a replica-exchange leg to spread over.
+      env["GROSCORE_GPU_IDS"] = ",".join(str(g) for g in range(self.ngpus))
+      # The CPU threads its ranks share; job_fe.run turns them into -ntomp.
+      env["GROSCORE_LEG_THREADS"] = str(job.grant)
     env.update(job.env)
 
     try:
@@ -369,8 +446,14 @@ class Runner:
           self.cond.wait()
         self._set_state(job, "running")
         job.gpu = gpu
+        job.grant = self._grant(job)
         self.running += 1
-      self.say("%s: started on GPU %d (slot %d)" % (job.name, gpu, slot))
+        self.used += min(job.weight, self.slots)
+        self.tused += job.grant
+      self.say("%s: started on GPU %d (slot %d)%s"
+               % (job.name, gpu, slot,
+                  ", %d CPU thread(s) for %d rank(s)" % (job.grant, job.weight)
+                  if job.gpu_all else ""))
 
       # Whatever happens, the job must reach a terminal state and the slot must be
       # released: an exception escaping here would kill the worker thread and leave
@@ -386,6 +469,8 @@ class Runner:
           job.rc = rc
           self._set_state(job, "done" if rc == 0 else "failed")
           self.running -= 1
+          self.used -= min(job.weight, self.slots)
+          self.tused -= job.grant
           self.cond.notify_all()
         self.say("%s: %s (exit %s)" % (job.name, job.state, rc))
         try:
@@ -404,6 +489,8 @@ class Runner:
               "gpus\t%d\n"
               "slots\t%d\n"
               "threads\t%d\n"
+              "cpu_threads\t%d\n"
+              "cpu_threads_used\t%d\n"
               "total\t%d\n"
               "done\t%d\n"
               "failed\t%d\n"
@@ -412,7 +499,7 @@ class Runner:
               "pending\t%d\n"
               % (os.getpid(), time.strftime("%Y-%m-%d %H:%M:%S",
                                             time.localtime(self.started)),
-                 self.ngpus, self.slots, self.threads, len(self.jobs),
+                 self.ngpus, self.slots, self.threads, self.cpus, self.tused, len(self.jobs),
                  counts["done"], counts["failed"], counts["skipped"],
                  counts["running"], counts["pending"]))
     # Written through a private temp file so a reader never sees a half-written
@@ -448,8 +535,9 @@ class Runner:
     signal.signal(signal.SIGTERM, self.shutdown)
     signal.signal(signal.SIGINT, self.shutdown)
     self.say("GroScore local runner: %d job(s), %d slot(s) over %d GPU(s), "
-             "%d thread(s) per job." % (len(self.jobs), self.slots, self.ngpus,
-                                        self.threads))
+             "%d thread(s) per job, %d CPU thread(s) in all." % (len(self.jobs), self.slots,
+                                                                 self.ngpus, self.threads,
+                                                                 self.cpus))
     self._write_status()
 
     workers = [threading.Thread(target=self._worker, args=(k,), daemon=True)

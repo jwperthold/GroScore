@@ -1,0 +1,74 @@
+; seed_unbindC.mdp - the seeding pull of stage C: its block swept from local lambda 0 to 1
+; in 136 ps (delta-lambda and nsteps are set by job_fe.run), continuing the seed of
+; the stage before, with x and v written at 51 evenly spaced lambdas. Each state of
+; the stage's ladder starts from the frame nearest its lambda, then equilibrates
+; in its own Hamiltonian for the leg's equilibration time. Not part of any estimate.
+;
+; nsteps 34000 * dt 0.004 = 136 ps.
+
+integrator               = md
+nsteps                   = 34000
+dt                       = 0.004
+mass-repartition-factor  = 3
+
+nstxout                  = 0                ; set by job_fe.run
+nstxout-compressed       = 0
+compressed-x-precision   = 1000
+nstvout                  = 0                ; set by job_fe.run
+nstfout                  = 0
+nstenergy                = 2000
+nstlog                   = 2000
+nstcalcenergy            = 100
+
+comm-mode                = linear
+nstcomm                  = 1000
+
+continuation             = yes
+constraint_algorithm     = lincs
+constraints              = all-bonds
+lincs_iter               = 1
+lincs_order              = 6
+
+cutoff-scheme            = verlet
+ns_type                  = grid
+rlist                    = 1.4
+rcoulomb                 = 1.4
+rvdw                     = 1.4
+
+vdwtype                  = cut-off
+vdw-modifier             = none
+
+coulombtype              = PME
+coulomb-modifier         = none
+
+tcoupl                   = V-rescale
+tc-grps                  = Protein Non-Protein
+tau_t                    = 0.1  0.1
+ref_t                    = 310  310
+
+pcoupl                   = C-rescale
+pcoupltype               = isotropic
+tau_p                    = 2.0
+ref_p                    = 1.0
+compressibility          = 4.5e-5
+refcoord_scaling         = com
+
+pbc                      = xyz
+
+gen_vel                  = no
+
+; ---- Free energy ----
+free-energy              = yes
+init-lambda              = 0
+delta-lambda             = 0                ; set by job_fe.run
+nstdhdl                  = 0
+sc-alpha                 = 0
+
+; ---- COM pulling (groups and coordinates appended by make_boresch.py) ----
+pull                     = yes
+pull-print-com1          = no
+pull-print-com2          = no
+pull-print-ref-value     = no
+pull-print-components    = no
+pull-nstxout             = 0
+pull-nstfout             = 0

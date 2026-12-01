@@ -539,7 +539,7 @@ with tempfile.TemporaryDirectory(prefix="glycan_runner_") as tmp:
         if runner == "job.run":
             clean = block(src, r"^if \[\[ -f conf\.gro && ! -f emin_solv\.gro \]\]; then$", r"^fi$")
         else:
-            clean = block(src, r'^if \[\[ "\$MODE" != "cycle" && -f conf\.gro && ! -f emin_solv\.gro \]\] \\$',
+            clean = block(src, r'^if \[\[ "\$TASK" != 1 && -f conf\.gro && ! -f emin_solv\.gro \]\] \\$',
                           r"^fi$")
         gone = ["fused.pdb", "glycans.json", "glycan_unfused.gs", "glycan_failed.gs", "ligand_NAG_A.pdb",
                 "ligand_NAG_A_703.pdb", "ligand_info.gs", "ncaa_failed.gs"]
@@ -548,7 +548,7 @@ with tempfile.TemporaryDirectory(prefix="glycan_runner_") as tmp:
             os.makedirs(d)
             for f in gone + ["conf.gro", "input.pdb", "run.gs"]:
                 open(os.path.join(d, f), "w").write("x\n")
-            subprocess.run(["bash", "-c", "MODE=setup\n" + clean], cwd=d, capture_output=True, text=True)
+            subprocess.run(["bash", "-c", "MODE=setup\nTASK=0\n" + clean], cwd=d, capture_output=True, text=True)
             left = sorted(os.listdir(d))
         check("%s: the restart cleanup removes the fusion's files and every ligand_*.pdb" % runner,
               clean is not None and left == ["input.pdb", "run.gs"], left if clean else "no cleanup block")

@@ -120,7 +120,7 @@ def write(d, atoms, lig, ions, box, moves=()):
         f.write("%10.5f%10.5f%10.5f\n" % (box[0, 0], box[1, 1], box[2, 2]))
     open(os.path.join(d, "chain_map.gs"), "w").write("".join("%d\n" % r for r in lig))
     open(os.path.join(d, "ion_residues.gs"), "w").write("".join("%d\n" % r for r in ions))
-    for m in sorted({l["mdp"] for l in P.legs()}) + ["npt_c_fe.mdp"]:
+    for m in P.block_mdps():
         shutil.copy(os.path.join(TPL, m), d)
 
 
@@ -141,7 +141,7 @@ def marker(d):
     return open(p).read().strip() if os.path.isfile(p) else ""
 
 
-OUTPUTS = sorted({l["mdp"] for l in P.legs()}) + ["npt_c_fe.mdp", "index.ndx",
+OUTPUTS = P.block_mdps() + ["lambda_schedule.gs", "index.ndx",
                                                     "interface_contacts.gs",
                                                     "boresch_anchors.gs", "boresch_analytical.gs"]
 NUM = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$")
@@ -169,9 +169,9 @@ def candidates(err):
 
 
 def network_pairs(d):
-    """The network coordinates npt_c_fe.mdp carries, as group pairs with init."""
+    """The network coordinates npt_eq_fe.mdp carries, as group pairs with init."""
     kv = {}
-    for ln in open(os.path.join(d, "npt_c_fe.mdp")):
+    for ln in open(os.path.join(d, "npt_eq_fe.mdp")):
         s = ln.split(";")[0]
         if "=" in s:
             k, v = (x.strip() for x in s.split("=", 1))
@@ -237,7 +237,7 @@ for label, moves, named in cases:
           rc != 0 and marker(d) == "INPUT_FRAME_SPLIT", err[-300:])
     check("    naming %s" % named, named in err, err[-300:])
     check("    before any mdp got a pull block",
-          not any("pull-ngroups" in open(os.path.join(d, m)).read() for m in OUTPUTS[:3]))
+          not any("pull-ngroups" in open(os.path.join(d, m)).read() for m in P.block_mdps()))
 
 # ------------------------------------------------------------------ [5]
 print("\n[5] no false alarm on a long complex in one piece")

@@ -133,8 +133,8 @@ for flag, first, other in (("--sum-k", "9000", "8000"),
           key in said and _fmt(first) in said and _fmt(other) in said, said[-300:])
     shutil.rmtree(d, ignore_errors=True)
 
-print("\n[4b] a new cycle target is recorded without the not-comparable warning")
-# -n is how cycles are added (-n <more> --restart); it changes no work, so the
+print("\n[4b] a new repeat target is recorded without the not-comparable warning")
+# -n is how repeats are added (-n <more> --restart); it changes no result, so the
 # warning that works of the two values are not comparable was wrong for it (D10).
 d = fresh()
 run(d, "-n", "3")
@@ -142,7 +142,7 @@ r = run(d, "-n", "4")
 said = r.stdout + r.stderr
 check("-n 4 after -n 3: numruns 4 recorded", cfg(d).get("numruns") == "4", str(cfg(d)))
 check("  saying the target moved, without the not-comparable warning",
-      "Cycle target 3 in run_config.gs, now 4; recorded." in said
+      "Repeat target 3 in run_config.gs, now 4; recorded." in said
       and "this directory was set up with" not in said, said[-300:])
 shutil.rmtree(d, ignore_errors=True)
 

@@ -151,7 +151,7 @@ python ../groscore.py
 - `--ngpus N` - Number of GPUs to distribute local jobs over (mandatory with `--run-local`)
 - `--jobs-per-gpu N` - Concurrent jobs per GPU in local mode (default: 8; `0` starts every job at once)
 - `--threads-per-job N` - CPU threads per local job, i.e. `gmx mdrun -nt` (default: 1)
-- `--restart` - Resubmit jobs (useful for continuing interrupted runs). With a larger `-n` it adds cycles. A restart continues each structure where it stopped: a finished cycle is never run or integrated again, and once a structure's first pull leg has run its restraint set is kept as it is. `run.gs` is not rewritten, so `-ff`, `--no-cutout` and `--no-ligand-param` keep the values of the first submission. To rebuild a structure with other settings or code, set it up again in a fresh run directory. In GroScore-FE it also submits an archive job (`job_fe.run --archive`) for a structure whose cycles are all done but which is still a directory, as after an archive that failed
+- `--restart` - Resubmit jobs (useful for continuing interrupted runs). With a larger `-n` it adds cycles. A restart continues each structure where it stopped: a finished cycle is never run or integrated again, and once a structure's first pull leg has run its restraint set is kept as it is. `run.gs` is not rewritten, so `-ff`, `--no-cutout` and `--no-ligand-param` keep the values of the first submission. To rebuild a structure with other settings or code, set it up again in a fresh run directory. In GroScore-FE `-n` counts repeats, a restart submits every missing preparation and leg, and it also submits an archive job (`job_fe.run --archive`) for a structure whose legs are all done but which is still a directory, as after an archive that failed
 - `--inject-job-run` - Inject fresh job.run into archived (.tar.gz) structures and submit them. An archive is submitted only with this flag
 - `--rmsd-warn` - Threshold in Å for the [rebinding QC](#rebinding-sanity-check-qc) (default: 10.0). Flags structures; scores are unaffected
 
@@ -233,14 +233,13 @@ To stop a run, `kill` the pid in `local_runner.pid`; the runner terminates its r
 
 ## Rebinding Sanity Check (QC)
 
-A cycle's work only describes the intended binding event if the push leg actually put the complex back together. If the partners re-associate in a different pose, or drift apart and stay apart, the integrated force curve still yields a number, and that number describes a different event. Every cycle of both engines is therefore checked automatically; no extra command is needed.
+A cycle's work only describes the intended binding event if the push leg actually put the complex back together. If the partners re-associate in a different pose, or drift apart and stay apart, the integrated force curve still yields a number, and that number describes a different event. Every cycle of the classic engine is therefore checked automatically; no extra command is needed. GroScore-FE has no rebinding leg (each lambda state samples its own equilibrium), so the check is the classic engine's alone.
 
 `utils/rebound_rmsd.py` measures the **backbone RMSD between the bound state the cycle was equilibrated in and the state the rebinding leg ended in**:
 
 | Engine | Reference (bound) | Query (re-bound) | Stored in |
 |--------|-------------------|------------------|-----------|
 | `groscore.py` (classic) | `npt_c<N>.gro` | `bindrev_<2N>.gro` | 5th field of `results.d/<ID>_c<N>.gs` (row `ID N pull push RMSD`, `NaN` where missing); legacy run directories: 3rd column of `results_<2N>.gs` |
-| `groscore_fe.py` (FE) | `npt_c<N>.gro` | `bindrevA_<N>.gro` | last column of `results_fe.d/<id>_c<N>.gs` |
 
 ### Reading the result
 
@@ -266,7 +265,6 @@ Rebinding sanity check (backbone RMSD of the re-bound structure, warn > 10.0 A):
 
 The console stays short whatever the screen size: one aggregate line, then the ten worst structures (five bad cycles each) and a count of the rest. `grep HIGH_RMSD scores_avg.gs` gives the complete list. Individual per-cycle values are printed once each into the structure's own SLURM log, whereas the summary keeps the aggregate.
 
-`groscore_fe.py` behaves the same way, with `RMSD_mean_A` / `RMSD_max_A` columns and a `HIGH_RMSD` entry in the `Note` column of `scores_fe.gs`. There the query is the end of the reverse ramp. No leg starts from the rebound state: the reverse bound legs branch from the end of `holdfwd0`. A high RMSD marks a reverse ramp that ended away from the bound pose, i.e. a dissipative reverse path. It does not set the start state of any later leg. A second per-structure flag, `LOW_RECOVERY`, marks a structure whose median contact recovery over its scored cycles is below 0.85, where recovery is the fraction of restrained interface pairs back within 0.15 nm of their reference distance at the end of the reverse ramp (`utils/interface_qc.py`). Neither flag changes a free energy.
 
 ### Interpretation
 
@@ -277,7 +275,7 @@ The console stays short whatever the screen size: one aggregate line, then the t
 | > 10 Å | `HIGH_RMSD`. The partners did not return to the original pose. |
 | `nan` | Not measured: a legacy run directory without the check, a failed measurement, or (classic) a cycle whose legs did not finish. That cycle has no work values and is not scored. A missing RMSD never changes a score. |
 
-The threshold is `--rmsd-warn` (default 10.0 Å) on both engines. **Scores and free energies are always computed and reported**: the check runs alongside the pipeline and leaves every simulation, every cycle and every number in place. It marks which results warrant distrust: with a handful of flagged cycles, add cycles with `-n <more> --restart` and see whether the structure's score is dominated by them. `job.run` and `job_fe.run` take the new total from `GROSCORE_NUMCYCLES`, which the orchestrators set from `-n`. Pass the same `-n` to every later `groscore.py` invocation; `groscore_fe.py` remembers it in `run_config.gs`. Add `--inject-job-run` for structures whose cycles are all done: such a structure is archived, and an archive is submitted only with that flag.
+The threshold is `--rmsd-warn` (default 10.0 Å). **Scores and free energies are always computed and reported**: the check runs alongside the pipeline and leaves every simulation, every cycle and every number in place. It marks which results warrant distrust: with a handful of flagged cycles, add cycles with `-n <more> --restart` and see whether the structure's score is dominated by them. `job.run` takes the new total from `GROSCORE_NUMCYCLES`, which `groscore.py` sets from `-n`. Pass the same `-n` to every later `groscore.py` invocation. Add `--inject-job-run` for structures whose cycles are all done: such a structure is archived, and an archive is submitted only with that flag.
 
 A single measurement can also be taken by hand from inside a structure directory (`<project>/<structure_id>/`). Both frames are reassembled in space first, and `-v` reports the longest link of that assembly; a link far below half the box means no residue was placed at a wrong periodic image:
 
@@ -395,29 +393,66 @@ On a single GPU (consumer-grade RTX-class), expect roughly **10 GPU-hours per st
 > directory holds one protocol (see [Caveats](#caveats)).
 
 `groscore_fe.py`, together with `job_fe.run`, computes an absolute binding free
-energy. The classic engine's score carries the free-energy contribution of the
-empirical interface restraints, which biases it; here that contribution is
-accounted for explicitly.
-
-Over the unbinding leg the atom-atom interface restraints are switched off while a
-set of Boresch orientational restraints (one distance, two angles and three
-dihedrals, defined on backbone center-of-mass anchor groups) is switched on. The
-standard-state free energy of the Boresch restraint has a closed form (Boresch et
-al. 2003), hence its contribution in the separated state is obtained analytically.
-Every leg is run in both directions, and the works are combined with BAR, with the
-average and CGI estimators reported alongside as a convergence check.
+energy along a physical separation path. Its restraints are those of the
+nonequilibrium protocol before it (fe-1.5), coordinate for coordinate; what changed
+is how the free energy between them is obtained. Every leg is a ladder of discrete
+lambda states, run side by side and exchanged by Hamiltonian replica exchange
+(HREMD, `gmx mdrun -multidir -replex`). Every state samples its own equilibrium, so
+neighbouring states overlap by construction and every leg can be estimated with
+MBAR and BAR.
 
 ```
 dG_bind = -( dG_intro + dG_unbind + dG_release )
-   dG_intro     interface restraints introduced in the bound state   (dhdl)
-   dG_unbind    interface to Boresch handoff, separation to 1.0 nm   (pull + dhdl)
-   dG_release   analytical Boresch standard-state term               (closed form)
+   dG_intro     interface springs switched on in the complex           (1 ladder)
+   dG_unbind    springs faded out, Boresch restraints switched on, the
+                partners moved 1.0 nm apart along the anchor axis      (9 ladders, A-I)
+   dG_release   analytical Boresch standard-state term at r0 + 1.0 nm  (closed form)
 ```
 
-Since GROMACS provides no lambda-dependent pull reference, the switching work is
-captured in two channels which add without double-counting: the pull force, i.e.
-mechanical separation via the moving reference, and dH/dlambda, i.e. force-constant
-switching.
+The interface springs are atom pairs in contact across the interface, referenced
+to their mean distance over five probe equilibrations and sharing a total stiffness
+`--sum-k` (12500 kJ/mol/nm², so k_inter = sum_k / N). The Boresch restraints (one
+distance, two angles, three dihedrals between backbone-COM anchor triads) restrain
+all six relative rigid-body degrees of freedom. Along the ramp, u = 0 -> 1.0 nm and
+lambda = u / 1.0 nm: the springs fade as (1 - lambda) k_inter while each reference
+follows the rigid-translation arc |r_i + u n| of its pair, the Boresch distance
+reference moves to r0 + u, and all six Boresch restraints switch on as lambda K. An
+elastic network holds each partner's cut ends at every lambda.
+
+**Moving references need GROMACS merge request 6572.** A state's pull reference is
+interpolated in lambda between `pull-coordN-init` and `pull-coordN-initB`
+([merge request 6572](https://gitlab.com/gromacs/gromacs/-/merge_requests/6572),
+not yet in a release), and mdrun evaluates every state's pull energy at every other
+state exactly. The reference moves on a straight line in lambda, while the springs'
+arc is curved, so the ramp keeps fe-1.5's nine stages, each with its own chord, and
+each stage is one ladder. A GROMACS without the change reads `initB` as an unknown
+key and drops it; `job_fe.run` checks every grompp for that and stops the task.
+
+**Lambda states.** Neighbouring states are placed at equal increments of a ladder's
+thermodynamic length, the integral of sd(dH/dλ)/kT over lambda, aiming at 1.5 kT
+between neighbours (about 29 % exchange acceptance). For the ramp it was measured on
+fe-1.5's own trajectories (19-48 cycles of seven HADDOCK benchmark structures and
+2KTF), where dH/dλ is the force-constant switching plus the pull force times the
+reference motion (`utils/fe_protocol.py`, LAMBDA SPACING):
+
+| Ladder | u (nm) | L median / p90 (kT) | States |
+|--------|--------|---------------------|--------|
+| bound | 0 | 2-6, 31 on 1DFJ | 6 to 32, measured at setup from the probe frames |
+| unbindA | 0-0.120 | 5.0 / 6.2 | 6 |
+| unbindB | 0.120-0.166 | 2.9 / 3.3 | 4 |
+| unbindC | 0.166-0.200 | 2.1 / 2.4 | 3 |
+| unbindD | 0.200-0.250 | 2.9 / 3.7 | 4 |
+| unbindE | 0.250-0.310 | 3.5 / 4.7 | 5 |
+| unbindF | 0.310-0.379 | 4.1 / 5.2 | 5 |
+| unbindG | 0.379-0.490 | 6.9 / 8.7 | 7 |
+| unbindH | 0.490-0.622 | 7.9 / 9.2 | 8 |
+| unbindI | 0.622-1.000 | 21.4 / 25.4 | 18 |
+
+The stage ladders are sized for the 90th percentile and placed on the median
+profile, which crowds stage I towards its end, where the springs vanish. Each state
+runs 2 ns of equilibration and 10 ns of production, with exchanges every 2 ps. A
+repeat is about 0.8 µs in all (66 states and more), against 4.95 µs for fe-1.5's 50
+cycles.
 
 Invocation follows the classic engine, with the same inputs and directory layout:
 
@@ -425,105 +460,114 @@ Invocation follows the classic engine, with the same inputs and directory layout
 python3 /path/to/GroScore/groscore_fe.py -ff amber19sb_opc3
 ```
 
-`-n` is the total number of cycles per structure, 50 by default. At the first
-invocation `groscore_fe.py` records `-n`, `-ff`, `--sum-k`, `--sd-max`, `--temp`,
-`--cutout`/`--no-cutout` and `--ligand-param`/`--no-ligand-param` in
-`run_config.gs`, and every later invocation in the directory takes them from there;
-a value given that differs from the recorded one is used, recorded and warned about,
-except a new `-n`, which is recorded without a warning. Setup and cycles are separate jobs: one setup job per
-structure (`job_fe.run --setup`) and an array of its missing cycles
-(`job_fe.run --cycle N`) that waits for it. `--array-throttle N` caps the concurrent
-cycle tasks per structure, `--sequential` runs setup and all cycles in one job per
-structure, and `--n-boot-bar` sets the BAR bootstrap rows (default 5000).
+`-n` is the number of **repeats** per structure (default 1): independent passes
+through every leg on one setup, each from its own NVT/NPT equilibration and its own
+seeding. With two or more, the interval of dG_bind is the t-interval of the
+repeats; with one, it is the MBAR standard errors of the legs in quadrature. At the
+first invocation `groscore_fe.py` records `-n`, `-ff`, `--temp`,
+`--cutout`/`--no-cutout`, `--ligand-param`/`--no-ligand-param`, `--sum-k` and
+`--sd-max` in `run_config.gs`, and every later invocation in the directory takes
+them from there. Per structure it submits a setup job (`job_fe.run --setup`: stage
+0, five probe replicas, `make_boresch.py`), per repeat a preparation
+(`job_fe.run --prep R`: NVT ladder, 5 ns NPT, then a seeding pull through each
+ramp stage in turn, whose frames start that stage's states) and one job per leg
+(`job_fe.run --leg bound|unbindA|...|unbindI R`), each after the one it needs. A leg job asks
+SLURM for one task per lambda state; `--leg-gpus N` sets its GPUs. With
+`--run-local` a leg occupies one slot per state and sees every GPU.
 
-The task that finishes a structure's last cycle archives the structure directory as
-`<ID>.tar.gz`. The archive is tested with `gzip -t` before the directory is removed,
-and the log says `Archived <ID> to <ID>.tar.gz (N bytes, gzip test passed);
-directory removed.` The same line, with time and host, goes to `archive.log` in the
-run directory, the place to look under `--run-local`, whose job logs live inside the
-archived directory. A structure whose cycles are all done but which is still a
-directory, because its archive failed (a full disk, say), gets an archive-only job
-from `--restart` (with `--sequential`, its whole job, which archives at its end).
-By hand, `GROSCORE_NUMCYCLES=<-n> ./job.run --archive` inside the structure
-directory does the same; without the variable it takes the run's `-n` from
-`run_config.gs`. Every task prints a `Task start:` and a `Task end:` line with the
-time, the host, its SLURM job and the GPUs `nvidia-smi` lists, so a slow node or a
-lost GPU can be found from the log alone. The classic `job.run` archives and prints
-its banners the same way; a classic structure left a directory is archived by its
-next job, since `groscore.py --restart` submits every structure directory.
+**MPI GROMACS.** A ladder runs as one MPI job, which thread-MPI cannot do: the legs
+need an MPI build of GROMACS (`GROSCORE_GMX_MPI`, default `gmx_mpi`) and its
+launcher (`GROSCORE_MPIRUN`, default `srun` under SLURM and `mpirun` otherwise,
+called with `-n <states>`). Setup and preparation use `gmx` as before. Both must
+be builds with merge request 6572.
+Each rank runs as many OpenMP threads as the CPU threads the leg may use allow, at
+most 4 and at least 1: with `--run-local` the runner grants a leg the machine's free
+threads (less one per rank of each job ready to run beside it), under SLURM the job's
+allocation counts (srun gets `-c` to match), and a leg started by hand uses every
+thread of the machine. Only a ladder with more ranks than threads oversubscribes the
+CPU, at one thread per rank, and the job log says so. `GROSCORE_HREMD_NTOMP` fixes the
+threads per rank instead, and `GROSCORE_HREMD_TIMEOUT` sets the time a ladder may
+run (default 72h). GROMACS runs the update on the CPU under replica exchange.
 
-Results are written to `scores_fe.gs`: dG_bind in kJ/mol and as pKD under each of
-the three estimators, the three cycle components, one column pair per leg, and two
-per-row diagnostics. `Overlap_mean_pct` and `Overlap_min_pct` give the forward and
-reverse work overlap across every BAR channel, as a percentage of 2n; sorting on
-the minimum identifies the rows whose BAR values warrant caution, since a single
-channel without overlap withholds the whole estimate. `RMSD_mean_A` and
-`RMSD_max_A` carry the [rebinding sanity check](#rebinding-sanity-check-qc).
-The `Note` column carries `HIGH_RMSD`, `LOW_RECOVERY`, `NO_SCORE` (rows, but no
-finite score) and the BAR notes of withheld channels. A structure without a score
-shows its stage-0 status there (`LIGAND_FAIL`, `PROBE_FAIL`, ...), or `PENDING`
-(no cycle or no analytical term yet), `PROTOCOL_MISMATCH` (its directory was set
-up under another protocol) or `MIXED_LAYOUT` (its cycles carry different row
-layouts). With fewer than 3 cycles the overlap columns are `nan`. The report also
-prints, per bound sub-leg, the mean dissipation `(<W_f> + <W_r>)/2` paired by cycle,
-flagged `NEG_DISS` from 10 cycles on where it lies below zero by more than the
-two-sided 95 % Student-t quantile of its standard error. It is printed only and
-changes no number.
+Each leg is estimated by `utils/fe_analysis.py` as soon as it finishes, into
+`results_fe.d/<ID>_r<R>_<leg>.gs` (MBAR, BAR and TI with standard errors, the two
+halves of production estimated apart, the smallest neighbour overlap and exchange
+acceptance, round trips) and `results_fe.d/<ID>_r<R>_<leg>_states.gs` (one row per
+state). The structure is archived as `<ID>.tar.gz` once every leg of every repeat is
+done, as before.
 
-The protocol is defined in one place, `utils/fe_protocol.py`. The leg mdps, the
-pull blocks and per-stage rates, the leg sequence, the result-row layout and the
-leg diagnostic are all derived from the table at the top of that file, which is
-therefore the only place to edit when the cycle changes:
+Results are written to `scores_fe.gs`: dG_bind (MBAR) with its 95 % interval and as
+pKD, dG_bind from the neighbour-BAR sums, dG_intro and dG_unbind with their errors
+(the stage errors in quadrature), dG_release, the number of repeats, the smallest
+overlap and acceptance over all ladders, the release gap, each stage's dG, and a
+`Note`. `scores_fe_repeats.gs` has one row per repeat, and `fe_profiles.png` (with
+matplotlib) the bound leg's f(lambda) and the free energy along the whole ramp
+against u. `Note` carries (a stage's token prefixed with its letter, e.g.
+`I:LOW_OVERLAP`):
+
+| Token | Meaning |
+|-------|---------|
+| `LOW_OVERLAP` | a neighbour pair overlaps less than 0.03 (overlap matrix); MBAR and BAR are extrapolating there |
+| `LOW_ACCEPTANCE` | a neighbour pair exchanged less than 5 % of the time |
+| `HALVES_DIFFER` | the two halves of production disagree by more than three combined errors |
+| `BAR_MBAR_DIFFER` | the two estimators disagree by more than three combined errors |
+| `RELEASE_GAP` | after a rigid 1.0 nm translation along the anchor axis the partners' closest heavy atoms are inside rvdw |
+| `REPEATS_DISAGREE` | the repeats scatter more than their errors allow (χ², p < 0.01) |
+| `INCOMPLETE` | a leg was estimated from a shorter record than it was run for |
+
+A structure without a score shows its stage-0 status there (`LIGAND_FAIL`,
+`PROBE_FAIL`, ...), `PENDING`, or `PROTOCOL_MISMATCH` (its directory was set up under
+another protocol).
+
+The protocol is defined in one place, `utils/fe_protocol.py`. The mdps, the
+restraint blocks, the lambda ladders, the job sequence and the analysis are derived
+from it:
 
 ```bash
-python3 utils/fe_protocol.py        # the current cycle, leg by leg
-python3 utils/make_fe_mdps.py       # regenerate every force field's mdps from it
+python3 utils/fe_protocol.py        # the protocol, leg by leg
+python3 utils/make_fe_mdps.py       # regenerate every force field's templates from it
 ```
 
-The reasoning behind the cycle, i.e. the measurements it rests on, is kept in the
-comments of `fe_protocol.py` and `make_boresch.py`, alongside the code it
-constrains, and in the commit history.
+The reasoning behind it, i.e. the measurements it rests on, is kept in the comments
+of `fe_protocol.py` and `make_boresch.py`.
 
 ### Caveats
 
-- **`make_boresch.py` checks the restraints it writes.** It reads its own pull
-  block back through a zero-step grompp and stops the structure with
-  `BORESCH_FAIL` on any discrepancy.
+- **`make_boresch.py` checks the restraints it writes.** It reads every stage
+  block's Boresch coordinates back as text (init, initB, k, kB) and stage A's block
+  through a zero-step grompp, and stops the structure with `BORESCH_FAIL` on any
+  discrepancy.
+- **The far end of stage I is where the box matters.** Its last states hold the
+  springs at (nearly) zero strength for the whole leg, and GROMACS still stops when
+  any pull pair exceeds 0.49 × the box (fe-1.5's far-end hold lost 8 of 14 runs that
+  way until it dropped the springs, which a ladder cannot). The box is sized from the
+  probe replicas as before; the setup log gives the largest spring reference at
+  u = 1.0 nm against the limit, and a ladder stopped by the check says so.
 - **The electrostatics must match the force field.** `settings/gromos54a8` uses
   PME, whereas `settings/gromos54a8_rf` applies the reaction field GROMOS 54A8 was
   parametrized with (`epsilon_rf` 61, 1.4 nm cutoff sphere). The tree is selected
   with `-ff`.
-- **The reported interval is a bootstrap over the cycles of one run.** It covers
-  the cycle-to-cycle spread within a single setup, whose probe equilibration,
-  anchor triad and interface restraint set are drawn once and then held fixed for
-  every cycle of that run.
-- **The staged BAR sum assumes the holds between stages equilibrate the
-  interface.** Each stage is its own Crooks pair only if both of its runs start
-  from equilibrium, which at an internal boundary means the hold must have
-  equilibrated the interface. The holds settle dH/dlambda but do not equilibrate
-  the interface (`fe_protocol.py`, HOLD LENGTHS), so the staged BAR and CGI sums
-  can carry a bias their intervals do not show. `dG_unbind_1s`, the whole ramp in
-  one shot, does not depend on the holds, and the gap between it and the staged
-  value shows the size of that bias. The `dGbind_bar` column of `scores_fe.gs` is
-  the staged sum.
+- **One repeat's interval covers its sampling only.** The MBAR and BAR errors are
+  asymptotic, on data subsampled at each state's statistical inefficiency, and see
+  nothing a single run holds fixed (its equilibration, its seeding pull, its
+  starting interface). Use `-n 3` where the interval matters.
+- **The release is analytical.** It assumes the partners no longer interact at
+  r0 + 1.0 nm, fe-1.5's separation. `Release_gap_nm` in `scores_fe.gs` gives their
+  closest heavy atoms after a rigid 1.0 nm translation; on 2KTF it is 0.88 nm,
+  inside the 1.0 nm cutoff (`RELEASE_GAP`).
 - **A run directory holds one protocol.** `groscore_fe.py` records the protocol id
   of `utils/fe_protocol.py` (`PROTOCOL_ID`) in `run_config.gs` at the first
   submission into a directory, and `job_fe.run` writes it to each structure's
-  `protocol_id.gs` when its setup completes. A cycle never runs on a setup of
-  another protocol. `groscore_fe.py` refuses to submit into a directory that
-  records another id, or records none although it already holds work (a run
-  directory set up by an older FE protocol): start a fresh run directory for the
-  new protocol, holding only `sp.gs` and the structure directories with their
-  `input.pdb`. A refused invocation still scores what is there, with a warning,
-  except structures whose setup belongs to another protocol (`PROTOCOL_MISMATCH`),
-  and then exits 1. A structure held back from submission (another
-  protocol, result rows but no setup, an archive without `--inject-job-run`, a
-  setup whose last stage-0 status is `LIGAND_FAIL`, `BROKEN` or `ENTANGLED`) is
-  left untouched and listed in a `NOT SUBMITTED` block at the end of the
-  submission, with what to do. Such a setup would only reach the same verdict
-  again (a `LIGAND_FAIL` counts only when `ligand_failed.gs` gives a verdict, not a
-  crashed or killed parametrisation, which is submitted again); to set one up again
-  on purpose, append the line `<ID> SETUP_RUNNING` to `results_0.gs`.
+  `protocol_id.gs` when its setup completes. No leg runs on a setup of another
+  protocol, and `groscore_fe.py` refuses to submit into a directory that records
+  another id, or records none although it already holds work: start a fresh run
+  directory for a new protocol, holding only `sp.gs` and the structure directories
+  with their `input.pdb`. A structure held back from submission (another protocol,
+  results but no setup, an archive without `--inject-job-run`, a setup whose last
+  stage-0 status is `LIGAND_FAIL`, `BROKEN` or `ENTANGLED`) is left untouched and
+  listed in a `NOT SUBMITTED` block at the end of the submission, with what to do.
+  To set one up again on purpose, append the line `<ID> SETUP_RUNNING` to
+  `results_0.gs`.
 
 ## Heteroatom Support
 
@@ -629,7 +673,7 @@ This ensures proper topology generation even for structures with missing loops o
 
 - `.gs` - GroScore data files (whitespace-separated, `#` for comments)
   - Classic per-cycle results: one file per cycle, `results.d/<ID>_c<N>.gs`, holding `ID N pull push RMSD` (`NaN` where missing; space-separated). The RMSD is the [rebinding QC](#rebinding-sanity-check-qc) value. A legacy run directory holds `results_<n>.gs` instead, one work per line, and is still scored
-  - FE per-cycle rows: `results_fe.d/<id>_c<N>.gs`, 43 fields
+  - FE leg results: `results_fe.d/<ID>_r<R>_<leg>.gs`, a header line naming the fields and one row (MBAR, BAR and TI with errors, halves, overlap, acceptance, round trips, tail force, note), and `<ID>_r<R>_<leg>_states.gs`, one row per lambda state
   - Classic score files carry `Score`, `CI95`, `Cycles_Used`, the QC columns, `BAR`, `BAR_CI95`, `BAR_note` and `Score_note`
 - `.mdp` - GROMACS molecular dynamics parameter files
 - `.gro` - GROMACS coordinate files
@@ -685,15 +729,14 @@ GroScore/
     ├── make_disres_en.py            # Distance restraints & elastic network
     ├── integrate.py                 # Force curve integration
     ├── rebound_rmsd.py              # Rebinding QC (re-bound vs. bound backbone RMSD)
-    ├── estimators.py                # BAR and its overlap statistic, used by both orchestrators
+    ├── estimators.py                # BAR and its overlap statistic (classic); MBAR, BAR of two states, statistical inefficiency (FE)
     ├── local_runner.py              # --run-local: background job pool, one GPU per slot
-    ├── fe_protocol.py               # GroScore-FE: the cycle defined once (legs, rates, row layout, protocol id)
-    ├── make_fe_mdps.py              # GroScore-FE: every force field's leg mdps, generated from fe_protocol.py
-    ├── make_boresch.py              # GroScore-FE: Boresch, interface and elastic-network restraints for the legs
+    ├── fe_protocol.py               # GroScore-FE: the protocol defined once (legs, spacing rule, lengths, protocol id)
+    ├── make_fe_mdps.py              # GroScore-FE: every force field's FE mdp templates, generated from fe_protocol.py
+    ├── make_boresch.py              # GroScore-FE: Boresch and elastic-network restraints, lambda ladders, analytical term
+    ├── fe_analysis.py               # GroScore-FE: MBAR, BAR and TI of one leg's lambda ladder
     ├── measure_box.py               # GroScore-FE: production box size from the probe equilibration
-    ├── integrate_dhdl.py            # GroScore-FE: dH/dlambda switching work
-    ├── interface_qc.py              # GroScore-FE: interface contact recovery after rebinding
-    ├── fe_leg_efficiency.py         # GroScore-FE: where a leg's hysteresis comes from, and what a longer leg or more cycles would buy
+    ├── interface_qc.py              # interface contact recovery between two frames (diagnostic)
     └── fe_node_report.py            # Slow-node report from finished GROMACS logs (the --exclude list of the VSC-5 templates)
 ```
 
@@ -709,11 +752,11 @@ Only the last status line of a structure in `results_0.gs` counts. Any other sta
 
 **ENTANGLED status**: Topological knots detected. The protein structure may have threading artifacts that would invalidate pulling simulations.
 
-**SETUP_RUNNING status**: A setup is in progress, or was interrupted (resubmit with `--restart`). It is not a failure. `groscore.py` does not score the structure until the setup ends in `OK` and writes `SETUP_RUNNING` in place of its score; `groscore_fe.py` scores the cycles the structure already has, or lists it as `PENDING`.
+**SETUP_RUNNING status**: A setup is in progress, or was interrupted (resubmit with `--restart`). It is not a failure. `groscore.py` does not score the structure until the setup ends in `OK` and writes `SETUP_RUNNING` in place of its score; `groscore_fe.py` scores the repeats the structure already has, or lists it as `PENDING`.
 
 **FAILED status**: `pdb2gmx` left no `conf.gro` (e.g. `fix_pdb.py` refused residues that would merge), the vacuum minimization did not produce `emin_vac.gro` (grompp hit a topology/coordinate mismatch), the broken-loop or entanglement check crashed, or `GROSCORE_GLYCAN_MAX_SUGARS` is set but is not a whole number of at least 1 written in digits only (with ligand parametrization on). Check the structure's SLURM output for the first error.
 
-**SETUP_FAIL status**: Classic: solvation, the solvated minimization or the initial equilibration did not finish. FE: the setup produced no usable restraints, or it refused to run beside cycles it did not start (use a fresh run directory).
+**SETUP_FAIL status**: Classic: solvation, the solvated minimization or the initial equilibration did not finish. FE: the setup produced no usable restraints or ladders, or it refused to run beside repeats it did not start (use a fresh run directory).
 
 **TRJCONV_FAIL status**: `gmx trjconv -pbc whole` produced no frame to build the restraints on.
 
@@ -731,9 +774,9 @@ Only the last status line of a structure in `results_0.gs` counts. Any other sta
 
 **RMSD reported as `nan`**: The measurement was not made. Possible reasons: a legacy run directory without the check; a frame could not be read or assembled; the index has no `[ Protein ]` group; `gmx rms` failed; or (classic) the cycle's legs did not finish. A missing RMSD never changes a score. The job log gives the reason (`rebound_rmsd: <ref> vs <query>: <reason>; no RMSD`, with the GROMACS error of `gmx rms` when that failed); to reproduce it, run `python3 ../../utils/rebound_rmsd.py --ref npt_c<N>.gro --query bindrev_<2N>.gro -v` inside the structure directory, which prints the reason to stderr and exits 1.
 
-**Job failures**: Ensure GROMACS modules are loaded and paths are correctly set in your SLURM environment. `job.run` and `job_fe.run` exit 1 when a cycle ends without a complete result. `job.run` (and `job_fe.run` outside `--cycle` mode) also exits 1 when another job holds `job_run.lock` in the structure directory, as after a second submission while the first still runs, or while an MD leg started by a job that was killed still runs; the message starts with "Safety check". A lock is taken over only from a job shown to be gone: on the same host by its pid and its running leg, on another host by `squeue`, which must answer (a controller error keeps the lock). If that job is gone and `squeue` cannot say so, remove the lock by hand and resubmit. An FE cycle task skips a cycle that another job is running (`results_fe_c<N>.lock` in the structure directory; remove it by hand if that job is gone and `squeue` cannot say so). A TERM (scancel, the walltime, stopping the local runner) stops the running leg and ends the job; the next run starts that leg again from step 0. An FE work that comes out NaN is explained in the job log under `... failed for cycle N`: `integrate_dhdl.py` refuses a dH/dλ record that is not whole (a broken, unparsable or cut row, a time that goes back or skips rows, or a missing head or last row) and names the line, and `integrate.py` names the row it cannot read or, for a pull-force record that stops short of the last row its mdp gives (floor(nsteps/pull-nstfout) rows; that last row is the one a disk filling up at the end of a leg loses), says where it ends. A damaged file stays damaged, and every rerun integrates it again: move aside the files of that leg and of every leg that goes on from it (each leg starts from the one before; `boundrev2`, `holdbrev1` and `boundrev1` from `holdfwd0`), or of the whole cycle, then resubmit with `--restart` to run them again. The classic `job.run` logs `integrate.py`'s reason as well, and a cycle whose legs all finished names the leg whose files to move aside (`<leg>.*`); the legs built from it are run again with it.
+**Job failures**: Ensure GROMACS modules are loaded and paths are correctly set in your SLURM environment. `job.run` exits 1 when a cycle ends without a complete result, `job_fe.run` when a preparation or a leg ends without its result. `job.run` (and `job_fe.run` outside `--prep` and `--leg`) also exits 1 when another job holds `job_run.lock` in the structure directory, as after a second submission while the first still runs, or while an MD leg started by a job that was killed still runs; the message starts with "Safety check". A lock is taken over only from a job shown to be gone: on the same host by its pid and its running leg, on another host by `squeue`, which must answer (a controller error keeps the lock). If that job is gone and `squeue` cannot say so, remove the lock by hand and resubmit. An FE preparation or leg task skips work that another job is running (`fe_r<R>/prep.lock`, `fe_r<R>/<leg>.lock` in the structure directory; remove it by hand if that job is gone and `squeue` cannot say so). A TERM (scancel, the walltime, stopping the local runner) stops the running leg and ends the job; the next run starts that leg again from step 0. An FE leg whose ladder ran but cannot be estimated (a state without its dhdl.xvg, energies missing for some state) gets no `.done`; `fe_analysis.py` gives the reason in the job log, and its states are kept in `fe_r<R>/<leg>/`. The classic `job.run` logs `integrate.py`'s reason as well, and a cycle whose legs all finished names the leg whose files to move aside (`<leg>.*`); the legs built from it are run again with it.
 
-Every MD leg that dies is started again from step 0, never from its own checkpoint: in `job.run` every NVT, NPT, pull and push leg, in `job_fe.run` every stage of the probe and of a cycle (the NVT stages, the probe NPT replicas, `npt_c` and the FE legs, each from a newly built tpr). An unfinished run is never continued, and a leg reads the checkpoint of the leg before only once that one has written its `.gro`. Both runners make up to `GROSCORE_LEG_RETRIES` attempts in all (default 2). In `job.run`, `GROSCORE_LEG_TIMEOUT` (default `24h`, sized for a CPU run; the VSC-5 GPU templates set `180m`) ends a 5 ns SMD leg or a minimization that hangs; its NVT/NPT legs have 60 min each. `job_fe.run` uses fixed limits: 60 min per NVT leg, 600 min for `npt_c` and each probe replica, 180 min per FE leg. A `job_fe.run --cycle` task waits up to `GROSCORE_SETUP_WAIT` seconds (default 21600) for its setup, checking every `GROSCORE_SETUP_POLL` seconds (default 30).
+Every MD leg that dies is started again from step 0, never from its own checkpoint: in `job.run` every NVT, NPT, pull and push leg, in `job_fe.run` every stage of the probe and of a repeat (the NVT stages, the probe NPT replicas, the NPT, the seeding runs and every replica-exchange ladder, each from newly built tprs). An unfinished run is never continued, and a leg reads the checkpoint of the leg before only once that one has written its `.gro`. Both runners make up to `GROSCORE_LEG_RETRIES` attempts in all (default 2). In `job.run`, `GROSCORE_LEG_TIMEOUT` (default `24h`, sized for a CPU run; the VSC-5 GPU templates set `180m`) ends a 5 ns SMD leg or a minimization that hangs; its NVT/NPT legs have 60 min each. `job_fe.run` uses fixed limits: 60 min per NVT leg, 600 min for the NPT, the seeding pull and each probe replica, and `GROSCORE_HREMD_TIMEOUT` (default 72h) per ladder. A `job_fe.run --prep` or `--leg` task waits up to `GROSCORE_SETUP_WAIT` seconds (default 21600) for its setup, checking every `GROSCORE_SETUP_POLL` seconds (default 30).
 
 **Ligand parametrization fails**: A ligand that cannot be parametrized or merged stops the structure as `LIGAND_FAIL`; `ligand_failed.gs` in the structure directory names the instance and the reason. A glycan that was not fused carries the reason after `glycan not fused:` in that line. Glycans of any size are fused by default; a glycan stopped by more sugars than a cap you set with `GROSCORE_GLYCAN_MAX_SUGARS` in the shell that submits the jobs is fused once you raise or unset it (unset or empty means no cap; otherwise a whole number of at least 1 in digits only, and anything else stops the structure as `FAILED`). AM1-BCC of a fused residue takes about 1 to 2.5 minutes with one sugar, about 3 with two and about 9 with three, and grows about with the cube of the residue size, so a large glycan lengthens the setup by hours. It has no time limit by default; `GROSCORE_GLYCAN_AM1BCC_WALL_S`, set the same way, gives the seconds all its attempts together may take, and a glycan whose residue exceeds it goes back to the ligands. CCD entries are read from `forcefield/ccd_cache` first. On nodes without network, prefetch them with `python3 utils/ccd_cache.py myproject/*/input.pdb` on a login node. To go on, fix the deposited ligand, or run without ligands with `--no-ligand-param`.
 

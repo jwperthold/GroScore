@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """The interface stiffness budget: how it is remembered, and that it stays a budget.
 
-sum_k is a property of the restraint set, so every cycle in a run directory has to
-be built with the same value or their works are not comparable. It therefore lives
+sum_k is a property of the restraint set, so every repeat in a run directory has to
+be built with the same value or their legs are not comparable. It therefore lives
 in run_config.gs alongside numruns rather than in a flag someone has to retype, and
 job_fe.run reads it back from there. What must hold:
 
   * the first invocation records it, later ones inherit it
   * asking for a different value in a directory that already has one WARNS
   * job_fe.run's own reader agrees with what groscore_fe.py wrote
-  * k is the budget divided by however many springs there are, exactly
+  * k is the budget divided by however many springs there are, exactly, and it is
+    what every block's springs carry
 
 Standalone, no pytest: python3 tests/test_sum_k.py
 """
@@ -82,17 +83,12 @@ check("a later invocation without the flag keeps it",
 check("numruns still works alongside it", cfg(tmp).get("numruns") == "3",
       "cfg=%r" % cfg(tmp))
 
-print("\n[0b] numruns defaults to a count BAR can actually score from")
-m3 = re.search(r"^DEFAULT_NUMRUNS\s*=\s*(\d+)", fe, re.M)
-check("groscore_fe.py names DEFAULT_NUMRUNS", m3 is not None)
-if m3:
-    check("and it is at least 20, the floor for fitting two work distributions",
-          int(m3.group(1)) >= 20, m3.group(1))
-cl = open(os.path.join(ROOT, "groscore.py")).read()
-m4 = re.search(r"'--numruns'.*?default=(\d+)", cl, re.S)
-check("the classic engine keeps its own smaller default", m4 is not None
-      and int(m4.group(1)) < int(m3.group(1)), "classic=%s fe=%s"
-      % (m4.group(1) if m4 else None, m3.group(1) if m3 else None))
+print("\n[0b] numruns (repeats) defaults to the protocol's count")
+sys.path.insert(0, os.path.join(ROOT, "utils"))
+import fe_protocol as P
+check("groscore_fe.py takes DEFAULT_NUMRUNS from fe_protocol.DEFAULT_REPEATS",
+      re.search(r"^DEFAULT_NUMRUNS\s*=\s*P\.DEFAULT_REPEATS", fe, re.M) is not None)
+check("  which is at least 1", P.DEFAULT_REPEATS >= 1, P.DEFAULT_REPEATS)
 
 print("\n[1b] a fresh directory records the default rather than leaving it implicit")
 fresh = tempfile.mkdtemp(prefix="sumk_fresh_")
@@ -100,8 +96,8 @@ shutil.copy(os.path.join(tmp, "sp.gs"), fresh)
 run_fe(fresh, numruns=None)
 check("run_config.gs states the default stiffness with no flag given",
       cfg(fresh).get("sum_k") == "12500", "cfg=%r" % cfg(fresh))
-check("and the default cycle count too, so neither can be reached by fallback",
-      cfg(fresh).get("numruns") == (m3.group(1) if m3 else "50"),
+check("and the default repeat count too, so neither can be reached by fallback",
+      cfg(fresh).get("numruns") == str(P.DEFAULT_REPEATS),
       "cfg=%r" % cfg(fresh))
 run_fe(fresh, numruns=None)
 check("and a second invocation neither changes nor warns about it",
@@ -165,10 +161,12 @@ for total, n in ((25000.0, 656), (12500.0, 656), (12500.0, 188), (8000.0, 461)):
     check("N=%d at sum_k=%g gives k=%.4f and N*k back" % (n, total, k),
           abs(n * k - total) < 1e-9)
 
-print("\n[5] the pull-path weights are ratios, so sum_k cannot touch them")
-check("write_pull_weights never mentions sum_k or k_inter",
-      "sum_k" not in mb.split("def write_pull_weights")[1].split("def write_pull_block")[0]
-      and "k_inter" not in mb.split("def write_pull_weights")[1].split("def write_pull_block")[0])
+print("\n[5] every block's springs carry k_inter, scaled only by lambda")
+bc = mb.split("def build_coords(family, leg=None)")[1].split("\ndef ")[0]
+check("the stage springs fade k_inter (1 - lambda) between the stage's ends",
+      "k=k_inter * (1.0 - l0), kB=k_inter * (1.0 - l1)" in bc)
+check("the bound springs switch on 0 -> k_inter", "k=0.0, kB=k_inter" in bc)
+check("and sum_k reaches them only through k_inter", "sum_k" not in bc)
 
 shutil.rmtree(tmp, ignore_errors=True)
 print()

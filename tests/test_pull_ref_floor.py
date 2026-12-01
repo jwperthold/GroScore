@@ -8,26 +8,26 @@ THE FAILURE. make_boresch.py builds each interface reference from two sources,
 with dist_i the ensemble mean over the probe replicas and r_i the pair vector in
 the single reference frame. For a pair whose frame vector points against the pull
 axis and whose frame distance exceeds its mean by more than its offset from the
-axis, ref_i(u) goes negative. grompp refuses a negative pull-coordN-init, and mdrun
-stops at the first step where init + rate*t < 0:
+axis, ref_i(u) goes negative. grompp refuses a negative pull-coordN-init (and, with
+GROMACS merge request 6572, a negative initB), and under fe-1.5 mdrun stopped at the
+first step where init + rate*t < 0:
 
     Pull reference distance for coordinate 780 (-0.000000) needs to be non-negative
 
 That removed 1IBR (coordinate 780, stage G), 2B42 (666, G) and 1BVN (357, H) from
 the second HADDOCK pass in all 20 cycles, and 1AKJ (164, G) from the first.
 
-WHAT THIS DOES. Loads pair_displacement and build_coords (and interface_chord,
-elastic_network_coords and PULL_REF_FLOOR_NM when present) from the source of
-utils/make_boresch.py, since the script parses argv at import. Feeds them a
-synthetic interface: the four pairs reconstructed from grompp's own pull tables in
-the benchmark logs, plus 400 ordinary pairs. Runs every leg that carries the
-UNBIND pull block (every ramp stage and hold; the far-end hold drops its interface
-coordinates and is skipped) and evaluates each interface reference the way mdrun
-does: init written '%.8f', rate '%.10g', both read back in single precision,
-t = step * dt.
+fe-2.0 runs the same restraints at discrete lambda states: each ramp stage is one
+ladder whose references move linearly in lambda from pull-coordN-init (the stage's
+start) to pull-coordN-initB (its end). A reference is therefore non-negative at
+every state iff both ends are, as written ('%.8f') and read back in single
+precision.
 
-Fails on 431510c (28 leg/pair combinations below zero, 20 negative inits, lowest
--0.064 nm, no floor defined) and passes with the floor of PULL_REF_FLOOR_NM.
+WHAT THIS DOES. Loads pair_displacement, interface_chord, elastic_network_coords
+and build_coords from the source of utils/make_boresch.py, since the script parses
+argv at import. Feeds them a synthetic interface: the four pairs reconstructed from
+grompp's own pull tables in the benchmark logs, plus 400 ordinary pairs, and builds
+every stage block and the bound block.
 
 Standalone, no pytest: python3 tests/test_pull_ref_floor.py
 """
@@ -39,7 +39,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "utils"))
 import fe_protocol as P
 
-DT = 0.004
 failures = []
 
 
@@ -124,7 +123,7 @@ prot2 = [("GLY2", 2, "CA", 5000 + k, 0.0, 0.0, 0.0) for k in range(NPAIR)]
 interdis = [(k, k, dists[k]) for k in range(NPAIR)]
 
 ns = dict(np=np, sys=sys, P=P,
-          args=SimpleNamespace(pull_dist=P.PULL_DIST, pull_rate=0.00005),
+          args=SimpleNamespace(pull_dist=P.PULL_DIST),
           PULL_AXIS=nhat, _pair_vec=vecs, interdis=interdis,
           prot1_data=prot1, prot2_data=prot2, k_inter=12500.0 / NPAIR,
           boresch_group_ndx=lambda r: "bor_%s" % r, ref_r=0.8, K_R=4184.0,
@@ -145,146 +144,84 @@ for fn in ("pair_displacement", "interface_chord", "elastic_network_coords",
     exec(compile(code, fn, "exec"), ns)
 
 
-def unbind_block(leg):
-    """Does this leg carry the unbind pull block? fe_protocol says so through the
-    'block' key since v1.5. Before that every stage and hold got it, including the
-    two holds inside the bound lambda schedule."""
-    if "block" in leg:
-        return leg["block"] == "unbind"
-    return leg["kind"] in ("stage", "hold")
-
-
-# ---------------------------------------------------------------- run every leg
+# ---------------------------------------------------------------- every block
 print("\nsource: utils/make_boresch.py as it is")
-legs = []
-for l in P.legs():
-    if not unbind_block(l) or (l["u_from"] >= P.PULL_DIST and l["kind"] == "hold"):
-        continue          # the far-end hold drops its interface coordinates
-    nsteps = int(round(l["ps"] / DT))
-    ps = nsteps * DT      # what leg_ps() reads back from the mdp
-    dirn = "fwd" if l["u_to"] >= l["u_from"] else "rev"
-    _pg, co = ns["build_coords"]("unbind", dirn, u_from=l["u_from"], u_to=l["u_to"], ps=ps)
+check("PULL_REF_FLOOR_NM is defined (got %s)" % FLOOR, FLOOR is not None and 0 < FLOOR < 0.0115)
+stages = []
+for l in P.stage_legs():
+    _pg, co = ns["build_coords"]("stage", l)
     iface = co[:NPAIR]
     init_s = ["%.8f" % c["init"] for c in iface]
-    rate_s = ["%.10g" % c["rate"] for c in iface]
-    i32 = np.array([float(np.float32(float(s))) for s in init_s])
-    r32 = np.array([float(np.float32(float(s))) for s in rate_s])
-    legs.append(dict(leg=l, nsteps=nsteps, ps=ps, co=iface, init_s=init_s, rate_s=rate_s,
-                     v0=i32, vend=i32 + r32 * (nsteps * DT), i32=i32, r32=r32))
-
-
-def first_negative(L, k):
-    """First step at which coordinate k's reference is below zero in leg L, or None."""
-    i, r = L["i32"][k], L["r32"][k]
-    if i < 0:
-        return 0
-    if r >= 0 or L["vend"][k] >= 0:
-        return None
-    s = int(i / (-r * DT))
-    for q in range(max(0, s - 3), min(L["nsteps"], s + 3) + 1):
-        if i + r * (q * DT) < 0:
-            return q
-    return None
-
+    initB_s = ["%.8f" % c.get("initB", c["init"]) for c in iface]
+    stages.append(dict(leg=l, co=co, iface=iface, init_s=init_s, initB_s=initB_s,
+                       a32=np.array([float(np.float32(float(x))) for x in init_s]),
+                       b32=np.array([float(np.float32(float(x))) for x in initB_s])))
+_pgb, cob = ns["build_coords"]("bound")
 
 print("\n[1] the reconstruction reproduces what grompp printed at every boundary the runs reached")
 for k, (name, dist, R, c, st, us, obs) in enumerate(RECON):
-    got = {}
-    for L in legs:
-        if L["leg"]["kind"] == "stage" and L["leg"]["dirn"] == "fwd":
-            got[round(L["leg"]["u_from"], 6)] = float(L["init_s"][k])
+    got = {round(S["leg"]["u_from"], 6): float(S["init_s"][k]) for S in stages}
     err = max(abs(got[round(u, 6)] - o) for u, o in zip(us, obs))
     check("%s: max |init - grompp| = %.4f nm over %d boundaries" % (name, err, len(us)),
           err <= 0.001, "%.4f" % err)
 
-print("\n[2] where the code under test sends each reconstructed reference below zero")
-for k, (name, *_rest) in enumerate(RECON):
-    st = RECON[k][4]
-    hit = None
-    for L in legs:                                   # run order
-        q = first_negative(L, k)
-        if q is not None:
-            hit = (L, q); break
-    if hit:
-        L, q = hit
-        kind = "grompp refuses the leg" if q == 0 else \
-            "mdrun dies at step %d of %d, t = %.0f ps (%.0f%%)" % (q, L["nsteps"], q * DT,
-                                                                 100.0 * q / L["nsteps"])
-        print("      %s: first in %s: %s; logs: stage %s, %s"
-              % (name, L["leg"]["name"], kind, st, EVIDENCE[name]))
-        same = L["leg"]["name"] == "bindfwd" + st
-        print("      %s  the failing leg is the one the logs show" % ("  " if same else "!!"))
-    else:
-        print("      %s: never below zero" % name)
+print("\n[2] no interface reference is below zero at any state of any stage")
+bad = [(S["leg"]["name"], names[k]) for S in stages for k in range(NPAIR)
+       if S["a32"][k] < 0 or S["b32"][k] < 0]
+check("init and initB >= 0 as read back (%d stages x %d pairs)" % (len(stages), NPAIR), not bad,
+      "%d stage/pair combinations, e.g. %s" % (len(bad), bad[:4]))
+neg = [(S["leg"]["name"], names[k]) for S in stages for k in range(NPAIR)
+       if float(S["init_s"][k]) < 0 or float(S["initB_s"][k]) < 0]
+check("  and as written", not neg, "%d, e.g. %s" % (len(neg), neg[:4]))
+lo = min(min(S["a32"].min(), S["b32"].min()) for S in stages)
+check("  with headroom: lowest end of any stage >= 1e-6 nm (got %.3e)" % lo, lo >= 1e-6)
+floored = sorted({names[k] for S in stages for k in range(NREC)
+                  if abs(S["a32"][k] - FLOOR) < 1e-7 or abs(S["b32"][k] - FLOOR) < 1e-7})
+check("the four reconstructed pairs are the ones held at the floor (%s)" % ", ".join(floored),
+      set(floored) == {r[0] for r in RECON})
+check("no ordinary pair is ever floored",
+      not any(abs(S["a32"][k] - FLOOR) < 1e-7 or abs(S["b32"][k] - FLOOR) < 1e-7
+              for S in stages for k in range(NREC, NPAIR)))
 
-print("\n[3] no interface reference goes below zero at any step of any leg, either direction")
-bad = [(L["leg"]["name"], names[k]) for L in legs for k in range(NPAIR)
-       if L["v0"][k] < 0 or L["vend"][k] < 0]
-check("references >= 0 at every step (%d legs x %d pairs)" % (len(legs), NPAIR), not bad,
-      "%d leg/pair combinations, e.g. %s" % (len(bad), bad[:4]))
+print("\n[3] continuity: each stage starts with the Hamiltonian the one before ends with")
+worst_r, worst_k = 0.0, 0.0
+for A, B in zip(stages, stages[1:]):
+    worst_r = max(worst_r, float(np.abs(A["b32"] - B["a32"]).max()))
+    for ca, cb in zip(A["co"], B["co"]):
+        worst_k = max(worst_k, abs(ca["kB"] - cb["k"]))
+        if ca.get("boresch"):
+            worst_r = max(worst_r, abs(ca["initB"] - cb["init"]))
+check("references: stage initB = next stage init (max %.2e nm)" % worst_r, worst_r <= 2e-7)
+check("force constants: stage kB = next stage k (max %.2e)" % worst_k, worst_k <= 1e-9)
+check("stage A starts where the bound leg ends: springs at their references, k_inter",
+      all(abs(c["init"] - b["init"]) < 1e-12 and abs(c["k"] - b["kB"]) < 1e-9
+          for c, b in zip(stages[0]["iface"], cob[:NPAIR])))
+check("  and its Boresch coordinates are off there", all(c["k"] == 0.0 for c in stages[0]["co"]
+                                                         if c.get("boresch")))
+last = stages[-1]
+check("stage I ends with the springs off and the Boresch at full strength, r at r0 + PULL_DIST",
+      all(c["kB"] == 0.0 for c in last["iface"])
+      and all(abs(c["kB"] - (ns["K_R"] if c["geometry"] == "distance" else ns["K_ANG_RAD"])) < 1e-9
+              for c in last["co"] if c.get("boresch"))
+      and any(c.get("boresch") and c["geometry"] == "distance"
+              and abs(c["initB"] - (ns["ref_r"] + P.PULL_DIST)) < 1e-12 for c in last["co"]))
 
-print("\n[4] grompp: no leg starts with a negative pull-coordN-init")
-neg = [(L["leg"]["name"], names[k]) for L in legs for k in range(NPAIR) if float(L["init_s"][k]) < 0]
-check("every written init >= 0", not neg, "%d, e.g. %s" % (len(neg), neg[:4]))
-
-print("\n[5] headroom: rounding cannot take a reference across zero at a leg's last step")
-lo = min(min(L["v0"].min(), L["vend"].min()) for L in legs)
-check("lowest reference at any leg start or end >= 1e-6 nm (got %.3e)" % lo, lo >= 1e-6)
-
-print("\n[6] continuity: each leg starts where the previous one ended")
-# The legs above are the ramp in run order. A protocol without the 'block' key
-# also lists the two bound-family holds there; they sit at u = 0 with init = dist,
-# as do holdfwd0 and the end of bindrevA, so they cannot open a jump either way.
-ramp = legs
-worst = 0.0
-for a, b in zip(ramp, ramp[1:]):
-    worst = max(worst, float(np.abs(a["vend"] - b["v0"]).max()))
-check("max jump between consecutive legs %.2e nm <= 2e-7" % worst, worst <= 2e-7)
-
-print("\n[7] Crooks: every reverse stage retraces its forward stage exactly")
-fw = {L["leg"]["stage"]: L for L in legs if L["leg"]["kind"] == "stage" and L["leg"]["dirn"] == "fwd"}
-rv = {L["leg"]["stage"]: L for L in legs if L["leg"]["kind"] == "stage" and L["leg"]["dirn"] == "rev"}
-d_init = max(float(np.abs(rv[s]["v0"] - fw[s]["vend"]).max()) for s in fw)
-d_rate = max(abs(float(rv[s]["co"][k]["rate"]) + float(fw[s]["co"][k]["rate"]))
-             for s in fw for k in range(NPAIR))
-check("reverse init = forward end (max %.2e nm)" % d_init, d_init <= 2e-7)
-check("reverse rate = -forward rate (max %.2e nm/ps)" % d_rate, d_rate <= 1e-15)
-
-print("\n[8] pull-work bookkeeping: weight * nominal / ps is the rate written")
-dw = 0.0
-for L in legs:
-    if L["leg"]["kind"] != "stage":
-        continue
-    nominal = (L["leg"]["u_to"] - L["leg"]["u_from"]) * P.PULL_DIST
-    for c in L["co"]:
-        dw = max(dw, abs(c["weight"] * nominal / L["ps"] - c["rate"]) / max(abs(c["rate"]), 1e-30))
-check("relative mismatch %.2e <= 1e-12" % dw, dw <= 1e-12)
-
-print("\n[9] ordinary pairs are written exactly as before the fix")
-diffs = 0
-for L in legs:
-    u0, u1, ps = L["leg"]["u_from"], L["leg"]["u_to"], L["ps"]
+print("\n[4] each stage is fe-1.5's ramp between its two ends")
+dev = 0.0
+for S in stages:
+    l = S["leg"]
+    for c in S["iface"]:
+        dev = max(dev, abs(c["k"] - ns["k_inter"] * (1 - l["lam_from"])),
+                  abs(c["kB"] - ns["k_inter"] * (1 - l["lam_to"])))
+    d0 = ns["pair_displacement"](l["u_from"])
+    d1 = ns["pair_displacement"](l["u_to"])
     for k in range(NREC, NPAIR):
-        v = vecs[k]
-        d0 = np.linalg.norm(v + u0 * P.PULL_DIST * nhat) - np.linalg.norm(v)
-        d1 = np.linalg.norm(v + u1 * P.PULL_DIST * nhat) - np.linalg.norm(v)
-        want_i = "%.8f" % (dists[k] + float(d0))
-        want_r = "%.10g" % ((float(d1 - d0) / ps) if u1 != u0 else 0.0)
-        diffs += (L["init_s"][k] != want_i) + (L["rate_s"][k] != want_r)
-check("%d ordinary pairs x %d legs: init and rate strings identical (%d differ)"
-      % (NPAIR - NREC, len(legs), diffs), diffs == 0)
-
-print("\n[10] the bound end of the ramp is untouched: stage A starts every spring at dist")
-a = fw["A"]
-nd = sum(a["init_s"][k] != "%.8f" % dists[k] for k in range(NPAIR))
-check("stage A init written as '%%.8f' %% dist for all %d pairs (%d differ)" % (NPAIR, nd),
-      nd == 0)
-
-print("\n[11] the floor itself")
-check("PULL_REF_FLOOR_NM is defined", FLOOR is not None, "absent")
-if FLOOR is not None:
-    check("1e-6 nm < floor (%.4g) < 0.0115 nm, the lowest reference a completed "
-          "stage ran with" % FLOOR, 1e-6 < FLOOR < 0.0115)
+        dev = max(dev, abs(S["iface"][k]["init"] - (dists[k] + d0[k])),
+                  abs(S["iface"][k]["initB"] - (dists[k] + d1[k])))
+    if any(c["rate"] != 0.0 for c in S["co"]):
+        dev = max(dev, 1.0)
+check("springs k_inter (1 - lambda) at both ends, references on the arc at both ends,"
+      " every rate 0 (max dev %.2e)" % dev, dev <= 1e-9)
 
 print()
 if failures:

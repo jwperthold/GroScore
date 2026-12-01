@@ -6,12 +6,9 @@ Three things here have silent failure modes, which is why they are pinned:
   * A dihedral averaged arithmetically across the +/-180 wrap gives a reference
     pointing the OTHER WAY and no error. That is the exact shape of the
     dihedral_deg sign bug that voided every work integral produced before b4c267f.
-  * A result row whose width no rule recognises is DROPPED by read_works without a
-    word, so a protocol change that widens the row can turn a finished run into
-    PENDING. The current width must parse and older widths must still parse.
-  * The bound leg is now split, and its sub-leg works must pair forward-to-reverse
-    across the centre of the row. Getting the pairing backwards is arithmetically
-    silent and thermodynamically wrong.
+  * The bound leg's lambda ladder is placed on the spring energy of the probe
+    frames (fe-2.0); measured against any reference but the emitted one it would
+    size the ladder for a different leg.
   * Since v1.5 the snapshot and the ensemble share one definition of the six
     Boresch coordinates, built from minimum-imaged vectors between COMs taken about
     each group's pbcatom, and the readback compares what the legs CARRY with
@@ -21,8 +18,6 @@ Three things here have silent failure modes, which is why they are pinned:
     emitted values against nothing, and three setups of the second HADDOCK pass left
     with references 103-115 degrees from the bound pose; the first v1.5 round checked
     the Python values, not the mdps (review R3).
-  * The reverse bound legs start from the forward handoff, so holdrev0 is gone and
-    holdfwd0 alone keeps the handoff length.
 
 Standalone, no pytest: python3 tests/test_ensemble_refs.py
 """
@@ -192,7 +187,7 @@ mb = open(os.path.join(REPO, "utils", "measure_box.py")).read()
 check("measure_box pools the frames of every replica",
       "nargs='+'" in mb and "for traj, tpr in zip(args.traj, args.tpr)" in mb)
 
-print("\n[4] the split bound leg reads back as it was written")
+print("\n[4] importing groscore_fe touches nothing")
 sys.argv = [sys.argv[0]]
 import tempfile, shutil
 # groscore_fe reads and writes run_config.gs in the working directory when it is
@@ -215,57 +210,25 @@ check("importing groscore_fe leaves the caller's run_config.gs as it was",
       (open(_rc_path, "rb").read() if os.path.isfile(_rc_path) else None) == _rc_before,
       "absent before" if _rc_before is None else "present before")
 
-check("the protocol declares more than one bound sub-leg", P.n_bound() > 1,
-      str(P.n_bound()))
-check("its lambda spans are contiguous 0 -> 1",
-      abs(P.BOUND[0][1]) < 1e-12 and abs(P.BOUND[-1][2] - 1.0) < 1e-12)
-
-# A synthetic row of the current width, with every field distinct, so a pairing
-# error cannot hide behind equal values.
-nf = P.result_nf()
-row = ["X", "1"] + ["%d" % (i + 1) for i in range(nf - 3)] + ["2.5"]
-d = tempfile.mkdtemp(prefix="ensrefs_")
-open(os.path.join(d, "X_c1.gs"), "w").write(" ".join(row) + "\n")
-w = G.read_works(os.path.join(d, "nope.gs"), d)
-check("a current-width row parses at all", "X" in w, "width %d" % nf)
-if "X" in w:
-    c = sorted(w["X"])[0]
-    nb, nst = len(c[1]), c[3]
-    check("with the right sub-leg and stage counts",
-          nb == P.n_bound() and nst == P.n_stages(), "%d/%d" % (nb, nst))
-    nw = 2 * nb + 4 * nst
-    # sub-leg i must pair field i with field nw-1-i, counting from the far end
-    ok = all(c[1][i] == (float(i + 1), float(nw - i)) for i in range(nb))
-    check("bound sub-legs pair across the centre of the row", ok, str(c[1]))
-    check("the RMSD is the last field", abs(c[2] - 2.5) < 1e-9, str(c[2]))
-shutil.rmtree(d, ignore_errors=True)
-
-print("\n[5] every older row width still parses")
-for nb_old, nst_old in ((1, 1), (1, 2), (1, 3)):
-    nf_old = 3 + 2 * nb_old + 4 * nst_old
-    d = tempfile.mkdtemp(prefix="ensrefs_old_")
-    row = ["Y", "1"] + ["%d" % (i + 1) for i in range(nf_old - 3)] + ["1.5"]
-    open(os.path.join(d, "Y_c1.gs"), "w").write(" ".join(row) + "\n")
-    w = G.read_works(os.path.join(d, "nope.gs"), d)
-    ok = "Y" in w and len(sorted(w["Y"])[0][1]) == nb_old \
-         and sorted(w["Y"])[0][3] == nst_old
-    check("legacy %d-field row (%d bound, %d stages)" % (nf_old, nb_old, nst_old), ok)
-    shutil.rmtree(d, ignore_errors=True)
-
-print("\n[6] the holds are what the measurement said they should be")
-check("mid-ramp holds are shorter than the handoffs",
-      P.RAMP_HOLD_PS < P.HANDOFF_HOLD_PS,
-      "%g vs %g" % (P.RAMP_HOLD_PS, P.HANDOFF_HOLD_PS))
-holds = {l["name"]: l["ps"] for l in P.legs() if l["kind"] == "hold"}
-# v1.5 removed holdrev0: the reverse bound legs branch from the end of holdfwd0, the
-# forward handoff, because the 1 ns holdrev0 removed a median 8% of a 14 kJ/mol
-# strain gap the rebound interface carried at u = 0 (bm_fe_amber_2/_ana/rlx_handoff.py).
-check("holdfwd0 keeps the handoff length",
-      holds.get("holdfwd0") == P.HANDOFF_HOLD_PS, str(holds))
-check("and no leg named holdrev0 exists any more",
-      "holdrev0" not in [l["name"] for l in P.legs()])
-check("every hold is at least 20x the 16 ps relaxation time measured on the ramp",
-      min(holds.values()) >= 20 * 16.0, "shortest %g ps" % min(holds.values()))
+print("\n[5] the bound ladder is measured on the frames the spring references come from")
+# The probe frames are samples of the bound leg's l = 0 state, and its schedule is
+# placed on the energy of the springs AS EMITTED: their ensemble-mean references at
+# k_inter. Measured against any other reference it would size the ladder for a
+# different leg.
+check("reference_on_ensemble keeps every kept pair's per-frame distance",
+      "IF_SERIES = {(i, j): d[:, n] for n, (i, j, _) in enumerate(pairs)}" in src)
+check("  after dropping the columns --sd-max drops", "      d = d[:, keep]\n" in src)
+_c = src[src.index("# PART 4c"):src.index('with open("boresch_analytical.gs", "w")')]
+check("the series are taken for the final spring set, in its order",
+      "_cols = [IF_SERIES.get((i, j)) for i, j, _ in interdis]" in _c)
+check("the deviations are from the emitted references",
+      "_dev = _D - np.array([dist for _, _, dist in interdis])[:, None]" in _c)
+check("at the springs' own force constant",
+      "_u = 0.5 * k_inter * (_dev ** 2).sum(0) / _kT" in _c)
+check("and handed to fe_protocol.measured_schedule", "P.measured_schedule(_u, rho=_rho)" in _c)
+check("PART 4c runs after the spring set and k_inter are final",
+      src.index("# PART 4c") > src.index("\nk_inter = args.sum_k / numinterdis"))
+check("the stage ladders are the protocol's", 'lambdas=list(_l["ladder"])' in _c)
 
 print()
 if failures:

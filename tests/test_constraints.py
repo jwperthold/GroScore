@@ -49,7 +49,8 @@ for t in trees:
         d = mdp(f)
         if d.get("integrator") == "md":
             sampling.append((os.path.basename(f), d))
-    check("has sampling mdps", len(sampling) >= 50, str(len(sampling)))
+    # 15 per tree since fe-2.0 (fe-1.5 had 55: one per ramp stage and hold).
+    check("has sampling mdps", len(sampling) >= 12, str(len(sampling)))
     for key, want in WANT.items():
         k = key.replace("-", "_")
         wrong = [n for n, d in sampling if d.get(k) != want]

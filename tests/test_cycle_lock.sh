@@ -1,16 +1,17 @@
 #!/bin/bash
 # The locks of job_fe.run, extracted verbatim and run against every case.
 #
-#   1-6  claim_cycle: one process per cycle. A live owner is respected, a dead one
-#        on this host is reclaimed, one on another host only when squeue says its
-#        SLURM job is gone, and never without a job id.
+#   1-6  claim_task: one process per repeat task (fe_r<R>/prep.lock,
+#        fe_r<R>/<leg>.lock). A live owner is respected, a dead one on this host is
+#        reclaimed, one on another host only when squeue says its SLURM job is gone,
+#        and never without a job id.
 #   7-11 the setup lock (job_run.lock): one setup or legacy job per structure
-#        directory, taken by --setup and by legacy mode, never by --cycle, and
-#        released on exit. It replaced a file-time guess that counted the files the
+#        directory, taken by --setup and by legacy mode, never by a --prep or --leg
+#        task, and released on exit. It replaced a file-time guess that counted the files the
 #        submitter writes, so a fresh --run-local --sequential start exited 0 at
 #        once and the local runner logged it 'done' (audit of 2026-10-04).
 #   12   a TERM (walltime, scancel, local-runner shutdown) stops the job with 143
-#        and releases its locks, in the setup and in the cycle phase. A trap that
+#        and releases its locks, in the setup and in the repeat phase. A trap that
 #        released without exiting let bash run the rest of the script and exit 0.
 #   13   squeue must answer (review S1): a controller error keeps the lock of an
 #        owner on another host, and of a live pid on this one; 'Invalid job id' and
@@ -20,13 +21,15 @@
 #        first took the lock.
 #   15   the running leg is part of the lock (review S3): a dead owner whose leg
 #        still runs keeps its lock; a TERM stops the leg at once (run_bg, stop_leg).
-#   16   the archive counts cycles 1..NUMCYCLES only (review S5).
+#   16   the archive counts the legs of repeats 1..NUMREPEATS only (review S5 of
+#        fe-1.5, whose cycles had the same shape), and a repeat counts only once
+#        every one of its legs is done.
 #   17   three processes and one stale lock (review V3): reclaimers take turns under
 #        LOCK.reclaim, so a late reclaimer leaves the lock another one has retaken
 #        and a third start does not get it too; a fresh mutex keeps other
 #        reclaimers out, one older than 60 s is removed; a lock that cannot be put
 #        back is reported, and nothing is left moved aside.
-#   18   no cycle starts while the structure is being archived (.archive.lock).
+#   18   no task starts while the structure is being archived (.archive.lock).
 #   Both runners carry the same lock functions; 13-15 and 17 run job.run's as well.
 #   The traps of job_fe.run also print the task's end line and stop an archive
 #   (task_banner, archive_abort); those functions are loaded too, with a stub
@@ -48,7 +51,7 @@ fn() { sed -n "/^$2() {\$/,/^}\$/p" "$1"; }
 LOCK_FNS="proc_start lock_put leg_alive take_lock run_bg stop_leg"
 TRAP_FNS="gpu_report task_banner archive_note archive_abort"
 
-# The cycle lock and its release, the shared take_lock and its helpers, and the
+# The task lock and its release, the shared take_lock and its helpers, and the
 # setup-lock block. The functions the traps call besides the locks come too, and a
 # stub stands in for nvidia-smi.
 mkdir -p "$W/nvbin"
@@ -56,12 +59,17 @@ printf '#!/bin/sh\necho "0, stub GPU, 00000000:01:00.0, 1 MiB, 2 MiB, 0 %%"\n' >
 chmod +x "$W/nvbin/nvidia-smi"
 export PATH="$W/nvbin:$PATH"
 eval "$(for f in $LOCK_FNS $TRAP_FNS; do fn "$JOB" $f; done)"
-eval "$(sed -n '/^  CYCLE_LOCK=\"\"$/,/^  }$/p' "$JOB" | sed 's/^  //')"
-eval "$(sed -n '/^  claim_cycle() {$/,/^  }$/p' "$JOB" | sed 's/^  //')"
+TASK_LOCK_BLOCK=$(sed -n '/^TASK_LOCK=""$/,/^}$/p' "$JOB")
+eval "$TASK_LOCK_BLOCK"
+eval "$(fn "$JOB" claim_task)"
+# The repeat tasks as the runner names their locks: claim_cycle N stands for the
+# preparation of repeat N.
+claim_cycle() { claim_task "fe_r$1/prep.lock" "prep r$1"; }
+release_cycle_lock() { release_task_lock; }
 # Only the first such block, and only if it is the lock: run verbatim, anything else
 # under that condition would start a setup.
 JOBLOCK_BLOCK=$(sed -n '/^JOB_LOCK=""$/,/^}$/p' "$JOB"; \
-                sed -n '/^if \[\[ "\$MODE" != "cycle" \]\]; then$/,/^fi$/{p;/^fi$/q}' "$JOB")
+                sed -n '/^if \[\[ "\$TASK" != 1 \]\]; then$/,/^fi$/{p;/^fi$/q}' "$JOB")
 case "$JOBLOCK_BLOCK" in
   *release_job_lock*take_lock*job_run.lock*) ;;
   *) JOBLOCK_BLOCK="" ;;
@@ -78,33 +86,33 @@ ck() {
 }
 has() { [ -d "$1" ] && echo y || echo n; }
 
-echo "=== 1. a free cycle is claimed ==="
+echo "=== 1. a free repeat task is claimed ==="
 claim_cycle 1 >/dev/null; ck "claim succeeds" "$?" "0"
-ck "lock exists" "$(has results_fe_c1.lock)" "y"
+ck "lock exists" "$(has fe_r1/prep.lock)" "y"
 ck "owner records host:pid:job" \
-   "$(awk -F: '{print NF}' results_fe_c1.lock/owner 2>/dev/null)" "3"
+   "$(awk -F: '{print NF}' fe_r1/prep.lock/owner 2>/dev/null)" "3"
 release_cycle_lock
-ck "release removes it" "$(has results_fe_c1.lock)" "n"
+ck "release removes it" "$(has fe_r1/prep.lock)" "n"
 
 echo
 echo "=== 2. a LIVE local owner is respected ==="
-mkdir -p results_fe_c2.lock; echo "$(hostname):$$:-" > results_fe_c2.lock/owner
+mkdir -p fe_r2/prep.lock; echo "$(hostname):$$:-" > fe_r2/prep.lock/owner
 claim_cycle 2 >/dev/null; ck "claim refused while pid is alive" "$?" "1"
-ck "lock left intact" "$(has results_fe_c2.lock)" "y"
-rm -rf results_fe_c2.lock
+ck "lock left intact" "$(has fe_r2/prep.lock)" "y"
+rm -rf fe_r2/prep.lock
 
 echo
 echo "=== 3. a DEAD local owner is reclaimed ==="
-mkdir -p results_fe_c3.lock; echo "$(hostname):4999999:-" > results_fe_c3.lock/owner
+mkdir -p fe_r3/prep.lock; echo "$(hostname):4999999:-" > fe_r3/prep.lock/owner
 claim_cycle 3 >/dev/null; ck "claim succeeds after reclaim" "$?" "0"
-ck "  and the owner is now this shell" "$(cut -d: -f2 results_fe_c3.lock/owner 2>/dev/null)" "$$"
+ck "  and the owner is now this shell" "$(cut -d: -f2 fe_r3/prep.lock/owner 2>/dev/null)" "$$"
 release_cycle_lock
 
 echo
 echo "=== 4. THE GAP: another host, hard-killed, no SLURM info ==="
-mkdir -p results_fe_c4.lock; echo "othernode:12345:-" > results_fe_c4.lock/owner
+mkdir -p fe_r4/prep.lock; echo "othernode:12345:-" > fe_r4/prep.lock/owner
 claim_cycle 4 >/dev/null; ck "still refused (cannot prove it is dead)" "$?" "1"
-rm -rf results_fe_c4.lock
+rm -rf fe_r4/prep.lock
 
 echo
 echo "=== 5. another host, but a SLURM job id that is NOT queued ==="
@@ -116,7 +124,7 @@ EOF
 chmod +x bin/squeue
 OLDPATH=$PATH
 PATH="$W/bin:$PATH"
-mkdir -p results_fe_c5.lock; echo "othernode:12345:987654" > results_fe_c5.lock/owner
+mkdir -p fe_r5/prep.lock; echo "othernode:12345:987654" > fe_r5/prep.lock/owner
 claim_cycle 5 >/dev/null; ck "reclaimed via squeue" "$?" "0"
 release_cycle_lock
 
@@ -127,16 +135,17 @@ cat > bin/squeue <<'EOF'
 echo "987654 gpu fe_2KTF jwp R 1:23 1 n3066-001"
 EOF
 chmod +x bin/squeue
-mkdir -p results_fe_c6.lock; echo "othernode:12345:987654" > results_fe_c6.lock/owner
+mkdir -p fe_r6/prep.lock; echo "othernode:12345:987654" > fe_r6/prep.lock/owner
 claim_cycle 6 >/dev/null; ck "refused while the job is running" "$?" "1"
-ck "lock left intact" "$(has results_fe_c6.lock)" "y"
+ck "lock left intact" "$(has fe_r6/prep.lock)" "y"
 PATH=$OLDPATH
 
 # The setup-lock block runs in a subshell per case, as the top of job_fe.run would:
 # it may exit, and its EXIT trap must release the lock when the subshell ends.
 setup_block() {   # setup_block MODE DIR -> prints REACHED if the job went on
   [ -n "$JOBLOCK_BLOCK" ] || { echo "NO LOCK BLOCK"; return 2; }
-  ( cd "$2" && MODE=$1 && eval "$JOBLOCK_BLOCK" && echo "REACHED $(cat job_run.lock/owner 2>/dev/null)" )
+  ( cd "$2" && MODE=$1 && TASK=0 && { [ "$1" != prep ] && [ "$1" != leg ] || TASK=1; }
+    eval "$JOBLOCK_BLOCK" && echo "REACHED $(cat job_run.lock/owner 2>/dev/null)" )
 }
 
 echo
@@ -168,11 +177,13 @@ ck "  after saying it reclaimed the lock" "$(echo "$out" | grep -c 'reclaiming s
 ck "  and releases it at the end" "$(has s9/job_run.lock)" "n"
 
 echo
-echo "=== 10. --cycle never takes job_run.lock ==="
+echo "=== 10. --prep and --leg never take job_run.lock ==="
 mkdir -p s10/job_run.lock; echo "$(hostname):$$:-" > s10/job_run.lock/owner
-out=$(setup_block cycle s10); rc=$?
-ck "a cycle task goes on while a setup holds the lock" "$rc $(echo "$out" | grep -c REACHED)" "0 1"
-ck "  and leaves that lock alone" "$(cat s10/job_run.lock/owner)" "$(hostname):$$:-"
+out=$(setup_block prep s10); rc=$?
+ck "a prep task goes on while a setup holds the lock" "$rc $(echo "$out" | grep -c REACHED)" "0 1"
+out=$(setup_block leg s10); rc=$?
+ck "  and so does a leg task" "$rc $(echo "$out" | grep -c REACHED)" "0 1"
+ck "  and both leave that lock alone" "$(cat s10/job_run.lock/owner)" "$(hostname):$$:-"
 
 echo
 echo "=== 11. the archive leaves job_run.lock out ==="
@@ -180,8 +191,9 @@ echo "=== 11. the archive leaves job_run.lock out ==="
 # holds the lock.
 eval "$(fn "$JOB" archive_structure)"
 mkdir -p arc/S1/job_run.lock; echo "x" > arc/S1/job_run.lock/owner; echo "x" > arc/S1/keep.gs
-: > arc/S1/results_fe_c1.done
-( cd arc/S1 && STRUCT_ID=S1 && NUMCYCLES=1 && archive_structure ) > /dev/null
+mkdir -p arc/S1/fe_r1; : > arc/S1/fe_r1/restrain.done; : > arc/S1/fe_r1/separate.done
+FE_LEGS=(restrain separate)
+( cd arc/S1 && STRUCT_ID=S1 && NUMREPEATS=1 && archive_structure ) > /dev/null
 ck "the archive is written" "$([ -s arc/S1.tar.gz ] && echo y || echo n)" "y"
 ck "  with the structure's files" "$(tar -tzf arc/S1.tar.gz 2>/dev/null | grep -c 'S1/keep.gs')" "1"
 ck "  and without job_run.lock" "$(tar -tzf arc/S1.tar.gz 2>/dev/null | grep -c job_run.lock)" "0"
@@ -191,8 +203,8 @@ echo "=== 12. a TERM stops the job and releases its locks ==="
 # A trap on TERM that does not exit makes bash survive the signal and run the rest of
 # the script, then exit 0: SLURM's walltime TERM and the local runner's shutdown TERM
 # would let the job go on writing statuses for work it never did.
-CYCLE_TRAPS=$(grep "^  trap '.*release_cycle_lock" "$JOB" | sed 's/^  //')
-ck "the cycle phase sets its traps (EXIT, INT, TERM)" "$(echo "$CYCLE_TRAPS" | grep -c .)" "3"
+CYCLE_TRAPS=$(grep "^trap '.*release_task_lock" "$JOB")
+ck "the repeat phase sets its traps (EXIT, INT, TERM)" "$(echo "$CYCLE_TRAPS" | grep -c .)" "3"
 term_case() {   # term_case DIR SCRIPT -> "exit-code stopped|after locks-left"; output in DIR/out
   bash -c "cd '$1' && $2" > "$1/out" 2>&1 &
   local pid=$!
@@ -212,15 +224,15 @@ else
   got="no lock block"
 fi
 ck "a setup job hit by TERM exits 143, runs nothing after, holds no lock" "$got" "143 stopped 0"
-# A cycle: both locks held, the cycle phase's traps verbatim.
+# A task of the repeat phase: both locks held, the repeat phase's traps verbatim.
 mkdir -p s13
 SCRIPT13="$(declare -f $LOCK_FNS $TRAP_FNS)
 $(sed -n '/^JOB_LOCK=""$/,/^}$/p' "$JOB")
-$(sed -n '/^  CYCLE_LOCK=\"\"$/,/^  }$/p' "$JOB" | sed 's/^  //')
-mkdir results_fe_c1.lock job_run.lock; CYCLE_LOCK=results_fe_c1.lock; JOB_LOCK=\$PWD/job_run.lock
+$TASK_LOCK_BLOCK
+mkdir prep.lock job_run.lock; TASK_LOCK=\$PWD/prep.lock; JOB_LOCK=\$PWD/job_run.lock
 $CYCLE_TRAPS
 sleep 3; echo x > after"
-ck "a cycle hit by TERM exits 143, runs nothing after, holds no lock" "$(term_case s13 "$SCRIPT13")" "143 stopped 0"
+ck "a task hit by TERM exits 143, runs nothing after, holds no lock" "$(term_case s13 "$SCRIPT13")" "143 stopped 0"
 ck "  both print the task's end line with exit 143" \
    "$(cat s12/out s13/out 2>/dev/null | grep -c '^Task end: .*, exit 143, after [0-9]* s$')" "2"
 
@@ -318,16 +330,20 @@ use "$JOB"
 kill $LIVE 2>/dev/null; wait $LIVE 2>/dev/null
 
 echo
-echo "=== 16. the FE archive counts cycles 1..NUMCYCLES (review S5) ==="
+echo "=== 16. the FE archive counts the legs of repeats 1..NUMREPEATS (review S5) ==="
 mkdir -p ar16/S1
-( cd ar16/S1 && for c in $(seq 1 11) $(seq 21 40); do : > results_fe_c$c.done; done
-  echo partial > boundfwd1_12.xtc; echo "dG_release_kJ_mol 30.0" > boresch_analytical.gs )
-( cd ar16/S1 && NUMCYCLES=20 && STRUCT_ID=S1 && archive_structure ) > /dev/null 2>&1
-ck "cycles 1-11 and 21-40 done, -n 20: not archived, cycle 12 left alone" \
-   "$([ -f ar16/S1/boundfwd1_12.xtc ] && [ ! -e ar16/S1.tar.gz ] && echo kept || echo archived)" "kept"
-( cd ar16/S1 && for c in $(seq 12 20); do : > results_fe_c$c.done; done )
-( cd ar16/S1 && NUMCYCLES=20 && STRUCT_ID=S1 && archive_structure ) > /dev/null 2>&1
-ck "  and archived once 1-20 are all done" "$([ ! -d ar16/S1 ] && [ -s ar16/S1.tar.gz ] && echo archived || echo kept)" "archived"
+( cd ar16/S1 && for c in $(seq 1 11) $(seq 21 40); do mkdir -p fe_r$c; : > fe_r$c/restrain.done; : > fe_r$c/separate.done; done
+  mkdir -p fe_r12/separate; echo partial > fe_r12/separate/s00.xtc; echo "dG_release_kJ_mol 30.0" > boresch_analytical.gs )
+( cd ar16/S1 && NUMREPEATS=20 && STRUCT_ID=S1 && archive_structure ) > /dev/null 2>&1
+ck "repeats 1-11 and 21-40 done, -n 20: not archived, repeat 12 left alone" \
+   "$([ -f ar16/S1/fe_r12/separate/s00.xtc ] && [ ! -e ar16/S1.tar.gz ] && echo kept || echo archived)" "kept"
+( cd ar16/S1 && for c in $(seq 12 20); do mkdir -p fe_r$c; : > fe_r$c/restrain.done; done )
+( cd ar16/S1 && NUMREPEATS=20 && STRUCT_ID=S1 && archive_structure ) > /dev/null 2>&1
+ck "  repeats 12-20 with restrain done but not separate: still not archived" \
+   "$([ -d ar16/S1 ] && [ ! -e ar16/S1.tar.gz ] && echo kept || echo archived)" "kept"
+( cd ar16/S1 && for c in $(seq 12 20); do : > fe_r$c/separate.done; done )
+( cd ar16/S1 && NUMREPEATS=20 && STRUCT_ID=S1 && archive_structure ) > /dev/null 2>&1
+ck "  and archived once every leg of 1-20 is done" "$([ ! -d ar16/S1 ] && [ -s ar16/S1.tar.gz ] && echo archived || echo kept)" "archived"
 
 echo
 echo "=== 17. one stale lock, three processes: one holder, nothing moved aside (review V3) ==="
@@ -386,15 +402,15 @@ done
 use "$JOB"
 
 echo
-echo "=== 18. a cycle does not start while the structure is being archived ==="
+echo "=== 18. a task does not start while the structure is being archived ==="
 mkdir -p s18/.archive.lock
-out=$(cd s18 && STRUCT_ID=S18 && claim_cycle 3; echo "rc=$?")
+out=$(cd s18 && STRUCT_ID=S18 && claim_task fe_r3/unbindI.lock "leg unbindI r3"; echo "rc=$?")
 ck "claim refused while .archive.lock exists" \
    "$(echo "$out" | grep -c 'S18 is being archived') $(echo "$out" | grep -o 'rc=[0-9]*')" "1 rc=1"
-ck "  and the cycle lock it took is released" "$(has s18/results_fe_c3.lock)" "n"
+ck "  and the task lock it took is released" "$(has s18/fe_r3/unbindI.lock)" "n"
 rmdir s18/.archive.lock
-out=$(cd s18 && STRUCT_ID=S18 && claim_cycle 3; echo "rc=$?")
-ck "claimed once the marker is gone" "$(echo "$out" | grep -o 'rc=[0-9]*') $(has s18/results_fe_c3.lock)" "rc=0 y"
+out=$(cd s18 && STRUCT_ID=S18 && claim_task fe_r3/unbindI.lock "leg unbindI r3"; echo "rc=$?")
+ck "claimed once the marker is gone" "$(echo "$out" | grep -o 'rc=[0-9]*') $(has s18/fe_r3/unbindI.lock)" "rc=0 y"
 
 echo
 [ "$fail" = 0 ] && echo "all lock checks passed" || echo "LOCK CHECKS FAILED"

@@ -29,10 +29,10 @@ Pinned here, on files written in GROMACS's own layout (tab-separated rows, one
       last row. A record that lost only that row passes --tend (one interval) and
       is refused here, also when the row is there but cut; one that ends a row
       late is refused; four-decimal times pass.
-  [8] the runners hand it over: job_fe.run's pull_span and job.run's integ_opts,
-      taken from the scripts and run on every shipped pull mdp of every settings
-      tree, give floor(nsteps / pull-nstfout) * pull-nstfout * dt (bindfwdD:
-      2290 of 2291 ps), and integrate.py accepts what they print.
+  [8] the runner hands it over: job.run's integ_opts, taken from the script and
+      run on every shipped pull mdp of every settings tree, gives
+      floor(nsteps / pull-nstfout) * pull-nstfout * dt. (job_fe.run's pull_span did
+      the same for the fe-1.5 legs; fe-2.0 integrates no pull force.)
 Every refusal prints exactly NaN on stdout, so a caller that reads only stdout
 still writes a field no score accepts.
 
@@ -212,7 +212,7 @@ with tempfile.TemporaryDirectory() as d:
               "--last-ps", "%.10g" % (1333 * 3 * 0.00125))
     check("times rounded to four decimals (4.9988) match --last-ps 4.99875", rc_ok(res), res)
 
-print("\n[8] what the runners pass, on every shipped pull mdp")
+print("\n[8] what job.run passes, on every shipped pull mdp")
 import glob, re
 SETTINGS = os.path.join(ROOT, "settings")
 
@@ -237,55 +237,27 @@ def expected(path):
     return n * dt, (n // s) * s * dt
 
 
-src_fe = open(os.path.join(ROOT, "job_fe.run")).read()
 src_cl = open(os.path.join(ROOT, "job.run")).read()
-m_fe = re.search(r"\n(\s*)pull_span\(\) \{\n.*?\n\1\}\n", src_fe, re.S)
 m_cl = re.search(r"\n(\s*)integ_opts\(\) \{\n.*?\n\1\}\n", src_cl, re.S)
-check("job_fe.run defines pull_span(), job.run integ_opts()", bool(m_fe and m_cl))
-check("job_fe.run passes it to both integrate.py calls",
-      len(re.findall(r"utils/integrate\.py[^\n]*\\\n[^\n]*-r \$_rate[^\n]*\$_span\)", src_fe)) == 2)
+check("job.run defines integ_opts()", bool(m_cl))
 check("job.run passes the pull leg bind.mdp's and the push leg bindrev.mdp's",
       "PULL_OPTS=$(integ_opts bind.mdp)" in src_cl and "PUSH_OPTS=$(integ_opts bindrev.mdp)" in src_cl
       and "-f $PULL.xvg -nr $NUMPERTRES $PULL_OPTS)" in src_cl
       and "-f $PUSH.xvg -nr $NUMPERTRES $PUSH_OPTS)" in src_cl)
-check("found the shipped pull mdps (%d)" % len(mdps), len(mdps) >= 50, len(mdps))
+# Since fe-2.0 only the classic pull and push legs write pull forces (two per tree).
+check("found the shipped pull mdps (%d)" % len(mdps), len(mdps) >= 10, len(mdps))
 bad = []
-if m_fe and m_cl:
+if m_cl:
     for m in mdps:
         tend, last = expected(m)
-        fe = subprocess.run(["bash", "-c", m_fe.group(0) + '\npull_span "$1"', "_", m],
-                            capture_output=True, text=True).stdout.split()
         cl = subprocess.run(["bash", "-c", m_cl.group(0) + '\ninteg_opts "$1"', "_", m],
                             capture_output=True, text=True).stdout.split()
-        want_fe = ["--tend=%.10g" % tend, "--last-ps=%.10g" % last]
-        if fe != want_fe:
-            bad.append("pull_span %s: %s, want %s" % (os.path.relpath(m, SETTINGS), fe, want_fe))
         if cl[:4] != ["--tend", "%.10g" % tend, "--last-ps", "%.10g" % last]:
             bad.append("integ_opts %s: %s" % (os.path.relpath(m, SETTINGS), cl))
-check("both give --tend nsteps*dt and --last-ps floor(nsteps/nstfout)*nstfout*dt", not bad,
+check("integ_opts gives --tend nsteps*dt and --last-ps floor(nsteps/nstfout)*nstfout*dt", not bad,
       "; ".join(bad[:3]))
-dmdp = os.path.join(SETTINGS, "amber19sb_opc3", "bindfwdD_fe.mdp")
-if m_fe and os.path.isfile(dmdp):
-    span = subprocess.run(["bash", "-c", m_fe.group(0) + '\npull_span "$1"', "_", dmdp],
-                          capture_output=True, text=True).stdout.split()
-    check("bindfwdD_fe.mdp: --tend=2291 --last-ps=2290", span == ["--tend=2291", "--last-ps=2290"], span)
-    with tempfile.TemporaryDirectory() as d:
-        f_d = xvg(os.path.join(d, "bindfwdD_1_pullf.xvg"), FULL[:1146], 5)
-        check("  integrate.py takes them: the whole record passes",
-              is_work(run(f_d, "-nr", "3", *span), 0.0002 * 30 * 2290))
-        f_l = xvg(os.path.join(d, "bindfwdD_2_pullf.xvg"), FULL[:1145], 5)
-        check("  and refuses the record without its last row", is_nan(run(f_l, "-nr", "3", *span)))
-with tempfile.TemporaryDirectory() as d:
-    open(os.path.join(d, "x.mdp"), "w").write("nsteps = 1000\n")
-    fe = subprocess.run(["bash", "-c", m_fe.group(0) + '\npull_span "$1"', "_", os.path.join(d, "x.mdp")],
-                        capture_output=True, text=True) if m_fe else None
-    check("pull_span on an mdp without dt prints nothing and fails (the work stays NaN)",
-          fe is not None and fe.returncode != 0 and not fe.stdout.strip())
-    open(os.path.join(d, "y.mdp"), "w").write("nsteps = 1000\ndt = 0.004\n")
-    fe = subprocess.run(["bash", "-c", m_fe.group(0) + '\npull_span "$1"', "_", os.path.join(d, "y.mdp")],
-                        capture_output=True, text=True) if m_fe else None
-    check("  without pull-nstfout: --tend only", fe is not None and fe.stdout.split() == ["--tend=4"],
-          fe.stdout if fe else None)
+check("job_fe.run integrates no pull force any more (fe-2.0 estimates from dhdl.xvg)",
+      "utils/integrate.py" not in open(os.path.join(ROOT, "job_fe.run")).read())
 
 print()
 if failures:

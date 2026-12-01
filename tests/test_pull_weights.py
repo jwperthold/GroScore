@@ -12,6 +12,12 @@ equal to the work while every rate is the same. So integrate.py grew -R, and the
 thing that MUST hold is that -R with uniform weights reproduces the old number
 exactly -- otherwise every previously scored cycle silently changes meaning.
 
+fe-2.0 integrates no pull work (every leg is an equilibrium HREX ladder), so
+make_boresch.py writes no weights any more; -R stays an option of integrate.py, and
+[1]-[3] pin its arithmetic. The path itself is still fe-1.5's: each spring reference
+follows the chord of |r + u n| across its ramp stage, now as the init -> initB of
+that stage's ladder, and [4] keeps the reason for it on the shipped ramp stages.
+
 Standalone, no pytest: python3 tests/test_pull_weights.py
 """
 import os, shutil, sys, subprocess, tempfile, math
@@ -101,7 +107,7 @@ rc4, _, err4 = run(["-f", pf, "-nr", str(NCO), "-r", "1e-5", "-R",
 check("a missing weights file exits nonzero", rc4 != 0, err4)
 
 print("\n[4] the reference path: |r + u n| beats |r| + u on real contact geometry")
-# Reproduces what make_boresch now writes, from the shipped 2KTF setup if it is
+# The path make_boresch.py writes (pair_displacement, interface_chord), from the shipped 2KTF setup if it is
 # here; otherwise from a synthetic interface with the same statistics.
 d = os.path.join(ROOT, "test6", "2KTF")
 vecs, src = None, "synthetic"
@@ -131,7 +137,9 @@ nhat = np.array([0.0, 0.0, 1.0])
 if src != "synthetic":
     nhat = np.array([0.37, -0.51, 0.77]); nhat /= np.linalg.norm(nhat)
 d0 = np.linalg.norm(vecs, axis=1)
-RAMP = [(0.0, 0.3), (0.3, 0.5), (0.5, 1.0)]
+sys.path.insert(0, os.path.join(ROOT, "utils"))
+import fe_protocol as P
+RAMP = [(a, b) for _, a, b in P.RAMP]          # the nine stages, one ladder each
 
 
 def truth(u):
@@ -142,9 +150,10 @@ def rms(x):
     return float(np.sqrt((x ** 2).mean())) * 10.0
 
 
-worst_old = worst_new = 0.0
-for u in np.linspace(0.0, 1.0, 51):
+worst_old = worst_new = worst_one = 0.0
+for u in np.linspace(0.0, P.PULL_DIST, 201):
     worst_old = max(worst_old, rms((d0 + u) - truth(u)))
+    worst_one = max(worst_one, rms(d0 + (truth(P.PULL_DIST) - d0) * u / P.PULL_DIST - truth(u)))
     for a, b in RAMP:                       # one chord per stage, as shipped
         if a - 1e-9 <= u <= b + 1e-9:
             f = (u - a) / (b - a)
@@ -152,19 +161,14 @@ for u in np.linspace(0.0, 1.0, 51):
             worst_new = max(worst_new, rms(chord - truth(u)))
             break
 print("      source: %s" % src)
-print("      worst mismatch: common scalar %.2f A -> per-stage chord %.2f A"
-      % (worst_old, worst_new))
+print("      worst rms mismatch: common scalar %.2f A, one chord over the ramp %.2f A, "
+      "per-stage chord %.2f A" % (worst_old, worst_one, worst_new))
 check("the per-stage chord is at least 5x closer to the true path",
       worst_new * 5.0 < worst_old, "%.3f vs %.3f" % (worst_new, worst_old))
-check("and it is exact at every stage boundary",
+check("  and at least 5x closer than one chord over the whole ramp (one ladder)",
+      worst_new * 5.0 < worst_one, "%.3f vs %.3f" % (worst_new, worst_one))
+check("  and it is exact at every stage boundary",
       all(rms(truth(b) - truth(b)) < 1e-12 for _, b in RAMP))
-
-print("\n[5] weights are direction-independent, so one file serves fwd and rev")
-for a, b in RAMP:
-    fwd = (truth(b) - truth(a)) / ((b - a) * 1.0)
-    rev = (truth(a) - truth(b)) / ((a - b) * 1.0)
-    check("stage %.1f-%.1f: forward and reverse weights agree" % (a, b),
-          np.allclose(fwd, rev, atol=1e-12))
 
 shutil.rmtree(tmp, ignore_errors=True)
 print()

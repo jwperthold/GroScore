@@ -1,37 +1,43 @@
 #!/usr/bin/env python3
-"""job_fe.run end to end: the guards around its setup, its protocol and its cycles.
+"""job_fe.run end to end: the guards around its setup, its protocol and its repeats.
 
 The real job_fe.run runs in a scratch checkout whose helper scripts are stubs that
-log their arguments and write what the runner looks for, with a fake gmx that does
-the same, so every path below is the runner's own control flow, in seconds.
+log their arguments and write what the runner looks for, with a fake gmx, a fake
+gmx_mpi and a fake mpirun that do the same, so every path below is the runner's own
+control flow, in seconds.
 
-  [1] A FRESH --sequential --run-local START RUNS. The legacy safety check counted
-      files modified within 70 minutes, the ones the submitter writes included:
-      run.gs and job.run from groscore_fe.py and job_local.out, which
-      utils/local_runner.py opens before it starts job.run. So the job exited 0 at
-      once and the runner logged it 'done (exit 0)' (audit of 2026-10-04). Driven
-      here through the real local runner, the structure is set up, runs its cycle
-      and archives. On the way: the reference frame comes from assemble_frame.py,
-      not from trjconv -pbc cluster (contract F1; review FR1, 1IJK lost 720 of 1108
-      contact pairs to a split -f); protocol_id.gs records the protocol (F5); the
-      holds' <hold>_<c>.xvg are gzipped and kept; the setup lock is not archived.
+  [1] A FRESH --sequential --run-local START RUNS, through the real local runner:
+      the setup (the reference frame from assemble_frame.py, not trjconv -pbc
+      cluster; contract F1, review FR1), the repeat's preparation, every
+      replica-exchange ladder (one mpirun of gmx_mpi mdrun -multidir per leg, one
+      rank per lambda state), their estimates, and the archive. protocol_id.gs
+      records the protocol (F5); every state's dhdl.xvg is gzipped and kept; the
+      setup lock is not archived. (fe-1.5's file-time safety check, which made such
+      a start exit 0 at once, audit of 2026-10-04, must not come back.)
   [2] ONE SETUP OR LEGACY JOB PER DIRECTORY. While a live job holds job_run.lock a
       second legacy or --setup job exits 1 and touches nothing.
   [3] A lock left by a dead job on this host is reclaimed, and released on exit.
-  [4] LEGACY MODE HONOURS setup.done (review CYC-1). A pre-v1.5 directory (no
-      npt_c_fe.mdp, no protocol_id.gs) with cycle 1 finished and cycle 2 killed in
-      npt_c: legacy mode used to re-run the setup, which rebuilt the restraints on
-      the old probe, and cycle 2 then went on from its v1.4 checkpoint. Now the
-      setup is left alone, cycle 1 is integrated and cycle 2 stops, with no gmx
-      call at all.
-  [5] A SETUP NEVER VOUCHES FOR CYCLES IT DID NOT START. In the same directory
-      with setup.done removed, as the old guard advised, --setup refuses
-      (SETUP_FAIL) instead of rebuilding the restraints under the cycles, and the
-      waiting cycle tasks then exit on that status. A v1.5 directory whose marker
-      groscore_fe.py cleared is set up again as before.
-  [6] A CYCLE RUNS ONLY UNDER ITS SETUP'S PROTOCOL: protocol_id.gs of another
-      protocol, or none, stops it before any gmx call; the right one runs, also
-      while a setup or legacy job holds job_run.lock (cycle tasks never take it).
+  [4] LEGACY MODE HONOURS setup.done (review CYC-1). An fe-1.5 directory (cycles,
+      npt_c_fe.mdp, no protocol_id.gs, no lambda ladders): legacy mode does not set
+      it up again, warns, and runs nothing, with no gmx call.
+  [5] A SETUP NEVER VOUCHES FOR WORK IT DID NOT START. With setup.done removed over
+      fe-1.5 cycles, or over a repeat of another protocol, --setup refuses
+      (SETUP_FAIL) instead of rebuilding the restraints under them, and the waiting
+      prep and leg tasks then exit on that status. A directory of this protocol
+      whose marker groscore_fe.py cleared is set up again as before.
+  [6] A REPEAT RUNS ONLY UNDER ITS SETUP'S PROTOCOL: protocol_id.gs of another
+      protocol, or none, stops a --prep or --leg task before any gmx call; the right
+      one runs, also while a setup or legacy job holds job_run.lock (tasks never
+      take it). The preparation: the NVT ladder from emin_solv.gro, the NPT from
+      ./npt_eq_fe.mdp, seed_eq from ./seed_eq_fe.mdp, then one seeding pull per ramp
+      stage, A to I, each on the end of the one before, with nsteps a whole multiple
+      of FE_SEED_FRAMES, one x/v frame per share and lambda 0 -> 1. A stage's state
+      is grompp'd from the frame of its stage's seed nearest its lambda, a bound
+      state from the NPT; each state's mdp names its init-lambda-state; the analysis
+      gets the ladder and, for a stage, its span of the ramp. The task that completes
+      the last leg archives. A leg without its preparation, a preparation lock held
+      past the wait, an unknown leg, an fe-1.5 --cycle and a repeat beyond the total
+      are refused.
   [7] A failed assembly stops the setup as ASSEMBLE_FAIL, before make_boresch.py.
   [8] A make_boresch.py abort prints its reason from boresch_failed.gs, not a fixed
       "anchor selection failed" (review CYC-6).
@@ -45,9 +51,15 @@ the same, so every path below is the runner's own control flow, in seconds.
       box padding it measures again on the finished replicas, after a replica that
       died twice it runs that replica again from step 0, never from the checkpoint
       the dead run left; neither redoes the setup or a finished replica.
- [11] A cycle whose row is complete but whose results_fe_c<N>.done was never
-      written (a kill between the two) gets it from the next --cycle task, without a
-      gmx call or an integration; without it the structure was never archived.
+ [11] A LADDER IS NEVER CONTINUED, AND AN ESTIMATE IS NEVER SKIPPED. A ladder that
+      ran to the end but whose task died before its .done is estimated without a
+      gmx call; one that did not finish is removed and run again from step 0
+      (GROSCORE_LEG_RETRIES attempts) and then fails without a .done; one whose
+      estimate fails gets no .done and keeps its states.
+ [12] A GROMACS WITHOUT pull-coordN-initB (merge request 6572) is refused: a grompp
+      that reads it as an unknown key stops the seeding (at seed_eq, which carries
+      stage A's block) and a stage ladder, with a message naming the change, before
+      anything runs on it; the bound leg, which moves no reference, runs.
 
 Standalone, no pytest: python3 tests/test_fe_runner_guards.py
 """
@@ -56,12 +68,23 @@ import json, os, re, shutil, subprocess, sys, tarfile, tempfile, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JOB = os.path.join(ROOT, "job_fe.run")
 sys.path.insert(0, os.path.join(ROOT, "utils"))
-import fe_protocol as P            # scaffolding only: which files a cycle leaves
+import fe_protocol as P            # scaffolding only: which files a setup leaves
 
-WANT_ID = "fe-1.5-f78ecb6a"         # tests/test_protocol_id.py pins how it is made
-OTHER_ID = "fe-1.5-00000000"
+WANT_ID = P.PROTOCOL_ID             # tests/test_protocol_id.py pins how it is made
+OTHER_ID = "fe-2.0-hremd-00000000"
 HOST = subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip()
 failures = []
+
+# The ladders the stub setup writes: small, so a run is quick. Stage C gets a middle
+# state, so the frame a state starts from is tested off the ends of the seed.
+LAM = {"bound": ["0.000000", "0.300000", "1.000000"]}
+for _l in P.stage_legs():
+    LAM[_l["name"]] = (["0.000000", "0.491000", "1.000000"] if _l["stage"] == "C"
+                       else ["0.000000", "1.000000"])
+SCHED_TEXT = "# leg n L sigma source lambdas\n" + "".join(
+    "%s %d 1.0 1.0 stub %s\n" % (l, len(LAM[l]), " ".join(LAM[l])) for l in LAM)
+STAGES = [l["name"] for l in P.stage_legs()]
+NFRAMES = P.SEED_FRAMES + 1
 
 
 def check(name, ok, detail=""):
@@ -73,29 +96,72 @@ def check(name, ok, detail=""):
 FAKE_GMX = r"""#!/bin/bash
 echo "$*" >> "$GMXLOG"
 sub=$1; shift
-out=""; deffnm=""; dhdl=""; pf=""
+out=""; deffnm=""; dhdl=""; pf=""; chk=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out=$2; shift ;;
     -deffnm) deffnm=$2; shift ;;
     -dhdl) dhdl=$2; shift ;;
     -pf) pf=$2; shift ;;
+    -f) chk=$2; shift ;;
   esac
   shift
 done
 case "$sub" in
-  grompp) if [[ -n "$out" ]]; then [[ "$out" == *.tpr ]] || out="$out.tpr"; echo "fake tpr" > "$out"; fi ;;
+  grompp)
+    # A GROMACS without merge request 6572 (FAKE_NO_INITB): it warns about every
+    # pull-coordN-initB it meets and writes the tpr anyway, as -maxwarn lets it.
+    if [[ -n "$FAKE_NO_INITB" && -n "$chk" ]] && grep -Eq '^pull-coord[0-9]+-initB' "$chk"; then
+      echo "WARNING 1 [file $chk, line 300]:"
+      echo "  Unknown left-hand 'pull-coord1-initB' in parameter file"
+    fi
+    if [[ -n "$out" ]]; then [[ "$out" == *.tpr ]] || out="$out.tpr"; echo "fake tpr" > "$out"; fi ;;
   mdrun)
     if [[ -n "$deffnm" ]]; then
-      echo "fake cpt" > "$deffnm.cpt"; echo "fake gro" > "$deffnm.gro"
+      echo "fake cpt" > "$deffnm.cpt"; echo "fake gro" > "$deffnm.gro"; echo "fake trr" > "$deffnm.trr"
       # without -dhdl, mdrun -deffnm writes dH/dlambda to <deffnm>.xvg
       if [[ -n "$dhdl" ]]; then echo "0 0" > "$dhdl"; else echo "0 0" > "$deffnm.xvg"; fi
       [[ -n "$pf" ]] && echo "0 0" > "$pf"
     fi ;;
+  check)
+    # The frames of a finished seeding pull (FAKE_FRAMES overrides), in gmx check's
+    # layout.
+    n=${FAKE_FRAMES:-@NFRAMES@}
+    echo "Item        #frames Timestep (ps)"; echo "Coords          ${n:-0}    2000" ;;
   pdb2gmx) [[ -n "$out" ]] && echo "fake gro" > "$out"; echo "fake top" > topol.top ;;
   *) [[ -n "$out" ]] && echo "fake $sub" > "$out" ;;
 esac
 exit 0
+""".replace("@NFRAMES@", str(NFRAMES))
+
+# gmx_mpi mdrun -multidir <dirs> -s hremd.tpr -deffnm hremd -dhdl dhdl.xvg -replex N ...
+# writes, in every state directory, what a finished ladder leaves. HREMD_FAIL: only
+# the first state finishes and the run exits 1.
+FAKE_GMX_MPI = r"""#!/bin/bash
+echo "gmx_mpi $*" >> "$GMXLOG"
+shift
+dirs=(); multi=0; deffnm=hremd; dhdl=dhdl.xvg
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -multidir) multi=1; shift; continue ;;
+    -deffnm) deffnm=$2; multi=0; shift 2; continue ;;
+    -dhdl) dhdl=$2; multi=0; shift 2; continue ;;
+    -*) multi=0 ;;
+  esac
+  [[ $multi == 1 ]] && dirs+=("$1")
+  shift
+done
+for d in "${dirs[@]}"; do
+  echo "fake log" > "$d/$deffnm.log"; echo "0 0" > "$d/$dhdl"; echo "fake gro" > "$d/$deffnm.gro"
+  [[ -n "$HREMD_FAIL" ]] && exit 1
+done
+exit 0
+"""
+
+FAKE_MPIRUN = r"""#!/bin/bash
+echo "mpirun $*" >> "$GMXLOG"
+[[ "$1" == -n ]] && shift 2
+exec "$@"
 """
 
 STUB_HEAD = (
@@ -106,6 +172,8 @@ STUB_HEAD = (
     "    a = sys.argv[1:]\n"
     "    return a[a.index(k) + 1] if k in a else None\n")
 
+# What make_boresch.py leaves: a restraint block in every block mdp, npt_eq_fe.mdp
+# without pull code (no elastic network), both ladders, the analytical record.
 MAKE_BORESCH = r"""
 reason = os.environ.get("MB_ABORT")
 if reason:
@@ -114,19 +182,31 @@ if reason:
     print("0"); sys.exit(1)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import re, fe_protocol as P
-for m in sorted({l["mdp"] for l in P.legs()}):
-    if os.path.isfile(m):
-        open(m, "a").write("pull-ngroups             = 2\npull-ncoords             = 1\n")
-if os.path.isfile("npt_c_fe.mdp"):
-    t = re.sub(r"(?m)^pull(\s+)= yes", r"pull\1= no", open("npt_c_fe.mdp").read())
-    open("npt_c_fe.mdp", "w").write(t)
+for m in P.block_mdps():
+    if m != "npt_eq_fe.mdp" and os.path.isfile(m):
+        open(m, "a").write("pull-ngroups             = 2\npull-ncoords             = 1\n"
+                           + ("pull-coord1-initB       = 1.0\n" if "unbind" in m or "seed" in m else ""))
+if os.path.isfile("npt_eq_fe.mdp"):
+    t = re.sub(r"(?m)^pull(\s+)= yes", r"pull\1= no", open("npt_eq_fe.mdp").read())
+    open("npt_eq_fe.mdp", "w").write(t)
+open("lambda_schedule.gs", "w").write(@SCHED@)
 with open("boresch_analytical.gs", "w") as f:
-    f.write("dG_release_kJ_mol -30.0\npull_rate_nm_ps 0.00005\n")
-    for l in P.legs():
-        if l["kind"] == "stage":
-            f.write("stage_rate_nm_ps %s %.10g\n" % (l["name"], (l["u_to"] - l["u_from"]) / l["ps"]))
+    f.write("dG_release_kJ_mol -30.0\nref_r_bound_nm 1.2\nr0_release_nm 2.2\n"
+            "k_dist_kJ_mol_nm2 4184.0000\nrelease_gap_nm 1.3500\n")
 open("boresch_anchors.gs", "w").write("anchors stub\n")
 print("100")
+""".replace("@SCHED@", repr(SCHED_TEXT))
+
+# fe_analysis.py: one result row where --out says, unless ANALYSIS_RC makes it fail.
+ANALYSIS = r"""
+if os.environ.get("ANALYSIS_RC"):
+    sys.stderr.write("fe_analysis: stub refuses the ladder\n")
+    sys.exit(int(os.environ["ANALYSIS_RC"]))
+out = arg("--out")
+os.makedirs(os.path.dirname(out), exist_ok=True)
+open(out, "w").write("# GroScore-FE leg estimate\n# ID repeat leg dG_mbar se_mbar note\n"
+                     "%s %s %s 10.0 0.5 -\n" % (arg("--id"), arg("--repeat"), arg("--leg")))
+print("stub estimate written")
 """
 
 ASSEMBLE = r"""
@@ -172,10 +252,7 @@ if os.environ.get("PL_RC"):
 STUBS = {
     "check_brokenloop.py": 'print("0")\n', "check_entangledloops.py": 'print("0")\n',
     "measure_box.py": 'print("1.500")\n', "make_boresch.py": MAKE_BORESCH,
-    "assemble_frame.py": ASSEMBLE, "merge_ligand.py": MERGE,
-    "integrate.py": 'print("1.0")\n', "integrate_dhdl.py": 'print("1.0")\n',
-    "rebound_rmsd.py": 'print("1.0")\n',
-    "interface_qc.py": 'print("recovered 1.0 formed 1.0 rms_dev 0.0 sc_rmsd 0.0 npairs 1")\n',
+    "assemble_frame.py": ASSEMBLE, "merge_ligand.py": MERGE, "fe_analysis.py": ANALYSIS,
     "fuse_glycans.py": FUSE, "renumber_pdb.py": RENUMBER, "parametrize_ligand.py": PARAM_LIG,
 }
 for name in ("fix_pdb.py", "cap_termini.py", "fix_ion_protonation.py",
@@ -200,9 +277,10 @@ class Sandbox:
         os.symlink(os.path.join(ROOT, "settings"), os.path.join(self.co, "settings"))
         self.bin = os.path.join(base, "bin")
         os.makedirs(self.bin)
-        with open(os.path.join(self.bin, "gmx"), "w") as f:
-            f.write(FAKE_GMX)
-        os.chmod(os.path.join(self.bin, "gmx"), 0o755)
+        for name, body in (("gmx", FAKE_GMX), ("gmx_mpi", FAKE_GMX_MPI), ("mpirun", FAKE_MPIRUN)):
+            with open(os.path.join(self.bin, name), "w") as f:
+                f.write(body)
+            os.chmod(os.path.join(self.bin, name), 0o755)
         # Every task reports its GPUs at start and end; not this host's real ones.
         with open(os.path.join(self.bin, "nvidia-smi"), "w") as f:
             f.write('#!/bin/sh\necho "0, stub GPU, 00000000:01:00.0, 1 MiB, 2 MiB, 0 %"\n')
@@ -211,6 +289,8 @@ class Sandbox:
         self.stublog = os.path.join(base, "stub.log")
 
     def env(self, **extra):
+        # GROSCORE_GMX_MPI and GROSCORE_MPIRUN are left unset: the defaults, gmx_mpi
+        # and (outside SLURM) mpirun, are the fakes on PATH.
         e = {k: v for k, v in os.environ.items()
              if not k.startswith(("SLURM_", "GROSCORE_"))}
         e.update(PATH=self.bin + ":" + os.environ["PATH"], GMXLOG=self.gmxlog,
@@ -254,17 +334,19 @@ class Sandbox:
 
 def touch(d, *names, text="dummy\n"):
     for n in names:
-        with open(os.path.join(d, n), "w") as f:
+        p = os.path.join(d, n)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
             f.write(text)
 
 
-def crafted(sb, sid, v15, proto, setup_done=True, cycle1=True, cycle2_nptc=True,
-            restraints=True, runs="A 4 1 amber19sb_opc3 1"):
-    """A structure directory as a finished setup leaves it, made by hand. v15: it
-    has npt_c_fe.mdp; proto: protocol_id.gs text or None; cycle1: every leg of
-    cycle 1 finished; cycle2_nptc: cycle 2 killed in npt_c (its .tpr and .cpt, no
-    .gro), as a walltime kill leaves it; restraints: leg mdps, numpertres.gs and the
-    Boresch files exist."""
+def crafted(sb, sid, proto, setup_done=True, fe15=False, restraints=True, prepared=False,
+            runs="A 4 1 amber19sb_opc3 1"):
+    """A structure directory as a finished setup leaves it, made by hand. proto:
+    protocol_id.gs text or None; fe15: an fe-1.5 directory instead (npt_c_fe.mdp,
+    cycle 1 finished, cycle 2 killed in npt_c, no ladders); restraints: the block
+    mdps, lambda_schedule.gs, numpertres.gs and the Boresch files exist; prepared:
+    repeat 1's preparation finished (fe_r1/prep.done, its NPT and seeding pull)."""
     s = sb.struct(sid, runs)
     touch(s, "conf.gro", "conf_cutout.gro", "conf_vacbox.gro", "emin_vac.gro",
           "emin_solv.gro", "emin_solv.tpr", "topol.top", "index.ndx", "index_probe.ndx",
@@ -272,55 +354,51 @@ def crafted(sb, sid, v15, proto, setup_done=True, cycle1=True, cycle2_nptc=True,
           "npt_probe1.tpr", "box.gro", "chain_map.gs")
     touch(s, "boxpad.gs", text="1.500\n")
     tree = os.path.join(ROOT, "settings", "amber19sb_opc3")
-    legs = P.legs()
-    if restraints:
-        for m in sorted({l["mdp"] for l in legs}):
+    if restraints and not fe15:
+        for m in P.block_mdps():
             shutil.copy(os.path.join(tree, m), s)
-            with open(os.path.join(s, m), "a") as f:
-                f.write("pull-ngroups             = 2\n")
+            if m == "npt_eq_fe.mdp":
+                t = open(os.path.join(s, m)).read().replace(
+                    "pull                     = yes", "pull                     = no")
+                open(os.path.join(s, m), "w").write(t)
+            else:
+                with open(os.path.join(s, m), "a") as f:
+                    f.write("pull-ngroups             = 2\n")
+                    if "unbind" in m or "seed" in m:
+                        f.write("pull-coord1-initB       = 1.0\n")
         touch(s, "numpertres.gs", text="100\n")
         touch(s, "boresch_anchors.gs", text="anchors\n")
-        with open(os.path.join(s, "boresch_analytical.gs"), "w") as f:
-            f.write("dG_release_kJ_mol -30.0\npull_rate_nm_ps 0.00005\n")
-            for l in legs:
-                if l["kind"] == "stage":
-                    f.write("stage_rate_nm_ps %s %.10g\n"
-                            % (l["name"], (l["u_to"] - l["u_from"]) / l["ps"]))
-        if v15:
-            t = open(os.path.join(tree, "npt_c_fe.mdp")).read().replace(
-                "pull                     = yes", "pull                     = no")
-            with open(os.path.join(s, "npt_c_fe.mdp"), "w") as f:
-                f.write(t)
+        touch(s, "lambda_schedule.gs", text=SCHED_TEXT)
+        touch(s, "boresch_analytical.gs", text="dG_release_kJ_mol -30.0\nref_r_bound_nm 1.2\n"
+              "r0_release_nm 2.2\nk_dist_kJ_mol_nm2 4184.0000\nrelease_gap_nm 1.3500\n")
+    if fe15:
+        touch(s, "numpertres.gs", text="100\n")
+        touch(s, "boresch_anchors.gs", text="anchors\n")
+        touch(s, "boresch_analytical.gs", text="dG_release_kJ_mol -30.0\npull_rate_nm_ps 0.00005\n")
+        touch(s, "npt_c_fe.mdp", "bindfwdA_fe.mdp", "boundfwd1.mdp")
+        touch(s, "nvt_1_c1.tpr", "npt_c1.tpr", "npt_c1.cpt", "npt_c1.gro", "bindfwdA_1.gro",
+              "results_fe_c1.done")
+        for k in range(1, 6):
+            touch(s, *["nvt_%d_c2.%s" % (k, e) for e in ("tpr", "cpt", "gro")])
+        touch(s, "npt_c2.tpr", "npt_c2.cpt")
     if setup_done:
         touch(s, "setup.done", text="")
     if proto is not None:
         touch(s, "protocol_id.gs", text=proto + "\n")
-    if cycle1:
-        touch(s, "nvt_1_c1.tpr", "npt_c1.tpr", "npt_c1.cpt", "npt_c1.gro")
-        for l in legs:
-            touch(s, *["%s_1.%s" % (l["name"], e) for e in ("tpr", "cpt", "gro")])
-            if l["pull"]:
-                touch(s, "%s_1_pullf.xvg" % l["name"], text="0 0\n")
-            if l["dhdl"]:
-                touch(s, "%s_1_dhdl.xvg" % l["name"], text="0 0\n")
-    if cycle2_nptc:
-        for k in range(1, 6):
-            touch(s, *["nvt_%d_c2.%s" % (k, e) for e in ("tpr", "cpt", "gro")])
-        touch(s, "npt_c2.tpr", "npt_c2.cpt")
+    if prepared:
+        touch(s, *["fe_r1/%s" % n for n in ("npt.tpr", "npt.cpt", "npt.gro", "seed_eq.gro",
+                                           "prep.done")])
+        touch(s, *["fe_r1/seed_%s.%s" % (l, e) for l in STAGES for e in ("gro", "trr")])
     return s
 
 
-def age(s, hours=3):
-    """Date every file of s back, as a directory that has sat since its last job.
-    The file-time guard of older runners then lets a legacy job through, so what
-    such a runner does in the directory is what a test of it sees."""
-    t = time.time() - hours * 3600
-    for n in os.listdir(s):
-        os.utime(os.path.join(s, n), (t, t), follow_symlinks=False)
-
-
-def fields(path):
-    return len(open(path).read().split()) if os.path.isfile(path) else 0
+def ladder(s, rep, leg, finished=True):
+    """The state directories of a ladder that ran (each with hremd.gro if finished)."""
+    for k in range(len(LAM[leg])):
+        d = "fe_r%d/%s/s%02d" % (rep, leg, k)
+        touch(s, d + "/hremd.tpr", d + "/hremd.log", d + "/dhdl.xvg")
+        if finished:
+            touch(s, d + "/hremd.gro")
 
 
 def ls(d, n=5):
@@ -328,9 +406,18 @@ def ls(d, n=5):
     return sorted(os.listdir(d))[:n] if os.path.isdir(d) else "%s is gone" % os.path.basename(d)
 
 
+def grompps(sb, pat):
+    return [l for l in sb.gmx() if l.startswith("grompp") and pat in l]
+
+
 with tempfile.TemporaryDirectory() as tmp:
     sb = Sandbox(tmp)
     run = sb.run
+    owner = "%s:%d:-" % (HOST, os.getpid())
+    dt = 0.004
+    share = {l["name"]: max(1, int(l["seed_ps"] / P.SEED_FRAMES / dt + 0.5))
+             for l in P.stage_legs()}
+    replex = int(P.REPLEX_PS / dt + 0.5)
 
     # -----------------------------------------------------------------------
     print("\n[1] a fresh --sequential --run-local start, through the real local runner")
@@ -358,36 +445,48 @@ with tempfile.TemporaryDirectory() as tmp:
                 if n in names:
                     member[n] = t.extractfile(n).read().decode()
     out = member.get("S1/job_local.out", "")
-    check("  and runs to the end: cycle 1 done, structure archived",
+    check("  and runs to the end: every leg of repeat 1 done, structure archived",
           os.path.isfile(arc) and not os.path.isdir(os.path.join(run, "S1"))
-          and "S1/results_fe_c1.done" in names, (os.path.isfile(arc), names[:3]))
+          and "S1/fe_r1/prep.done" in names
+          and all("S1/fe_r1/%s.done" % l in names for l in LAM),
+          (os.path.isfile(arc), names[:3], out[-300:]))
     check("  the runner logs it done, exit 0", "S1: done (exit 0)" in rlog, rlog[-300:])
     check("  and no 70-minute safety exit in its log",
           "within the last 70 minutes" not in out and "Setup complete for S1" in out,
           out[-300:])
-    check("  the 43-field row is written",
-          fields(os.path.join(run, "results_fe.d", "S1_c1.gs")) == 43)
+    check("  one estimate per leg in results_fe.d",
+          all(os.path.isfile(os.path.join(run, "results_fe.d", "S1_r1_%s.gs" % l))
+              for l in LAM), sorted(os.listdir(os.path.join(run, "results_fe.d")))
+          if os.path.isdir(os.path.join(run, "results_fe.d")) else "no results_fe.d")
     check("  protocol_id.gs records %s" % WANT_ID,
           member.get("S1/protocol_id.gs", "").strip() == WANT_ID,
           member.get("S1/protocol_id.gs"))
-    check("  job_run.lock is not in the archive", not any("job_run.lock" in n for n in names),
+    check("  job_run.lock and no task lock is in the archive",
+          not any(n.endswith(".lock") or ".lock/" in n for n in names),
           [n for n in names if "lock" in n])
-    holds = ["S1/%s_1.xvg.gz" % h for h in ("holdfwd0", "holdbfwd1", "holdbrev1", "nptrev",
-                                             "holdrev3")]
-    check("  the holds' dH/dlambda files are kept, gzipped",
-          all(h in names for h in holds)
-          and not any(n.endswith(("holdfwd0_1.xvg", "nptrev_1.xvg")) for n in names),
-          [n for n in names if "hold" in n and "xvg" in n][:6])
+    dh = ["S1/fe_r1/%s/s%02d/dhdl.xvg.gz" % (l, k) for l in LAM for k in range(len(LAM[l]))]
+    check("  every state's dhdl.xvg is kept, gzipped",
+          all(h in names for h in dh) and not any(n.endswith("dhdl.xvg") for n in names),
+          [n for n in names if "dhdl" in n][:4])
+    g = sb.gmx()
+    mpi = [l for l in g if l.startswith("mpirun ")]
+    check("  one mpirun per leg, one rank per lambda state, -multidir over the states",
+          len(mpi) == len(LAM) and all(
+              any(l.startswith("mpirun -n %d gmx_mpi mdrun -multidir %s " % (
+                  len(LAM[leg]), " ".join("fe_r1/%s/s%02d" % (leg, k) for k in range(len(LAM[leg])))))
+                  for l in mpi) for leg in LAM), mpi)
+    check("  -s hremd.tpr -deffnm hremd -dhdl dhdl.xvg -replex %d (%g ps)" % (replex, P.REPLEX_PS),
+          all("-s hremd.tpr -deffnm hremd -dhdl dhdl.xvg -replex %d " % replex in l for l in mpi), mpi)
     asm = [l for l in sb.stubs() if l.startswith("assemble_frame.py ")]
     check("  the reference frame is assembled by assemble_frame.py from the whole frame",
           asm == ["assemble_frame.py -f npt_probe_whole.gro -n index_probe.ndx "
                   "-g Protein_Struct -o npt_probe_cluster.tmp.gro"], asm)
-    check("  and that is the frame make_boresch.py reads",
+    check("  and that is the frame make_boresch.py reads, with --pull-dist %g" % P.PULL_DIST,
           member.get("S1/npt_probe_cluster.gro", "").startswith(
               "assembled from npt_probe_whole.gro")
           and any(l.startswith("make_boresch.py -f npt_probe_cluster.gro")
-                  for l in sb.stubs()), member.get("S1/npt_probe_cluster.gro"))
-    g = sb.gmx()
+                  and "--pull-dist %g " % P.PULL_DIST in l for l in sb.stubs()),
+          [l for l in sb.stubs() if l.startswith("make_boresch")][:1])
     check("  trjconv -pbc cluster is not used",
           not [l for l in g if "-pbc cluster" in l], [l for l in g if "cluster" in l][:3])
     check("  the .pdb copy is made from the assembled frame",
@@ -430,36 +529,29 @@ with tempfile.TemporaryDirectory() as tmp:
           (r.returncode, sb.status("S3"), ls(s3)))
 
     # -----------------------------------------------------------------------
-    print("\n[4] legacy mode in a pre-v1.5 directory leaves its setup alone")
-    s4 = crafted(sb, "S4", v15=False, proto=None)
-    age(s4)
+    print("\n[4] legacy mode in an fe-1.5 directory leaves its setup alone")
+    s4 = crafted(sb, "S4", proto=None, fe15=True)
     r = sb.job(s4, (), GROSCORE_NUMCYCLES="2")
     st = sb.stubs()
     check("the setup is not re-run (no make_boresch.py, no assemble_frame.py)",
           not [l for l in st if l.startswith(("make_boresch", "assemble_frame"))],
           [l.split()[0] for l in st])
-    check("  no npt_c_fe.mdp appears, no SETUP_RUNNING line",
-          not os.path.exists(os.path.join(s4, "npt_c_fe.mdp")) and sb.status("S4") == [],
-          sb.status("S4"))
-    check("  it warns that the structure predates v1.5", "WARNING" in r.stdout
+    check("  no fe-2.0 file appears, no SETUP_RUNNING line",
+          not os.path.exists(os.path.join(s4, "lambda_schedule.gs"))
+          and not os.path.exists(os.path.join(s4, "fe_r1")) and sb.status("S4") == [],
+          (sb.status("S4"), ls(s4, 40)))
+    check("  it warns that the structure belongs to another protocol", "WARNING" in r.stdout
           and "fresh directory" in r.stdout, r.stdout[-400:])
-    check("  cycle 1, every leg done, is integrated: 43-field row and .done",
-          fields(os.path.join(run, "results_fe.d", "S4_c1.gs")) == 43
-          and os.path.isfile(os.path.join(s4, "results_fe_c1.done")))
-    check("  cycle 2, killed in npt_c, stops and names protocol_id.gs",
-          "Cycle 2 FAILED" in r.stdout and "protocol_id.gs" in r.stdout
-          and not os.path.isfile(os.path.join(s4, "results_fe_c2.done")), r.stdout[-400:])
     check("  with no gmx call at all, and exit 1", sb.gmx() == [] and r.returncode == 1,
-          (r.returncode, sb.gmx()[:3]))
-    # The cycle phase sets its own EXIT trap; it must still release the setup lock.
-    check("  and job_run.lock is released when the legacy job ends after its cycles",
+          (r.returncode, sb.gmx()[:3], r.stdout[-300:]))
+    check("  and job_run.lock is released when the legacy job ends",
           os.path.isdir(s4) and not os.path.exists(os.path.join(s4, "job_run.lock")), ls(s4))
 
     # -----------------------------------------------------------------------
-    print("\n[5] a setup never vouches for cycles it did not start")
-    s5 = crafted(sb, "S5", v15=False, proto=None, setup_done=False)
+    print("\n[5] a setup never vouches for work it did not start")
+    s5 = crafted(sb, "S5", proto=None, setup_done=False, fe15=True)
     r = sb.job(s5, ("--setup",))
-    check("--setup after setup.done was removed, cycles present: refused, SETUP_FAIL",
+    check("--setup after setup.done was removed over fe-1.5 cycles: refused, SETUP_FAIL",
           r.returncode == 0 and "Stage 0 refused" in r.stdout
           and sb.status("S5")[-1:] == ["SETUP_FAIL"], (r.returncode, sb.status("S5"),
                                                        r.stdout[-300:]))
@@ -468,54 +560,191 @@ with tempfile.TemporaryDirectory() as tmp:
           and not os.path.exists(os.path.join(s5, "setup.done"))
           and not os.path.exists(os.path.join(s5, "protocol_id.gs")),
           (sb.stubs()[:3], sb.gmx()[:3]))
-    r = sb.job(s5, ("--cycle", "2"), GROSCORE_NUMCYCLES="2", GROSCORE_SETUP_POLL="1",
-               GROSCORE_SETUP_WAIT="5")
-    check("  and a cycle task waiting on it exits 0 on that status, no gmx call",
-          r.returncode == 0 and "failed (SETUP_FAIL)" in r.stdout and sb.gmx() == [],
-          (r.returncode, r.stdout[-200:]))
-    s5b = crafted(sb, "S5b", v15=True, proto=WANT_ID, setup_done=False)
+    for args in (("--prep", "1"), ("--leg", "unbindA", "1")):
+        r = sb.job(s5, args, GROSCORE_NUMCYCLES="2", GROSCORE_SETUP_POLL="1",
+                   GROSCORE_SETUP_WAIT="5")
+        check("  and a %s task waiting on it exits 0 on that status, no gmx call" % args[0],
+              r.returncode == 0 and "failed (SETUP_FAIL)" in r.stdout
+              and "has nothing to run" in r.stdout and sb.gmx() == [],
+              (r.returncode, r.stdout[-200:]))
+    s5c = crafted(sb, "S5c", proto=OTHER_ID, setup_done=False, prepared=True)
+    r = sb.job(s5c, ("--setup",))
+    check("--setup with a repeat of another protocol in fe_r1/: refused, SETUP_FAIL",
+          r.returncode == 0 and "Stage 0 refused" in r.stdout
+          and "protocol_id.gs: %s" % OTHER_ID in r.stdout
+          and sb.status("S5c")[-1:] == ["SETUP_FAIL"] and sb.stubs() == [],
+          (r.returncode, sb.status("S5c"), r.stdout[-300:]))
+    s5b = crafted(sb, "S5b", proto=WANT_ID, setup_done=False, prepared=True)
     r = sb.job(s5b, ("--setup",))
-    check("a v1.5 directory whose setup.done was cleared is set up again as before",
+    check("a directory of this protocol whose setup.done was cleared is set up again",
           r.returncode == 0 and "Setup complete for S5b" in r.stdout
           and any(l.startswith("make_boresch.py") for l in sb.stubs())
           and os.path.isfile(os.path.join(s5b, "setup.done"))
           and open(os.path.join(s5b, "protocol_id.gs")).read().strip() == WANT_ID,
           (r.returncode, r.stdout[-300:]))
+    check("  and its prepared repeat is left as it was",
+          os.path.isfile(os.path.join(s5b, "fe_r1", "prep.done")), ls(os.path.join(s5b, "fe_r1")))
 
     # -----------------------------------------------------------------------
-    print("\n[6] a cycle runs only under its setup's protocol")
+    print("\n[6] a repeat runs only under its setup's protocol")
     for sid, proto, what in (("S6a", OTHER_ID, "set up for protocol %s" % OTHER_ID),
                              ("S6b", None, "no protocol_id.gs")):
-        s6 = crafted(sb, sid, v15=True, proto=proto, cycle2_nptc=False)
-        r = sb.job(s6, ("--cycle", "2"), GROSCORE_NUMCYCLES="2")
-        check("protocol_id.gs %s: cycle 2 stops, exit 1, no gmx call"
+        s6 = crafted(sb, sid, proto=proto)
+        r = sb.job(s6, ("--prep", "1"), GROSCORE_NUMCYCLES="2")
+        check("protocol_id.gs %s: --prep 1 stops, exit 1, no gmx call"
               % ("of another protocol" if proto else "absent"),
-              r.returncode == 1 and what in r.stdout and sb.gmx() == []
-              and not os.path.isfile(os.path.join(s6, "results_fe_c2.done")),
+              r.returncode == 1 and "Repeat 1 FAILED" in r.stdout and what in r.stdout
+              and sb.gmx() == [] and not os.path.isfile(os.path.join(s6, "fe_r1", "prep.done"))
+              and not os.path.exists(os.path.join(s6, "fe_r1", "prep.lock")),
               (r.returncode, r.stdout[-300:], sb.gmx()[:2]))
-    # Cycle 1 has no .done, so cycle 2 does not archive the structure, which stays
-    # for inspection. (A planted .archive.lock used to keep it; a cycle now does not
-    # start beside one.)
-    s6 = crafted(sb, "S6c", v15=True, proto=WANT_ID, cycle2_nptc=False)
+        touch(s6, "fe_r1/prep.done", text="")
+        r = sb.job(s6, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="2")
+        check("  and a --leg task on a prepared repeat too, releasing its lock",
+              r.returncode == 1 and "Repeat 1 leg bound FAILED" in r.stdout and what in r.stdout
+              and sb.gmx() == [] and not os.path.exists(os.path.join(s6, "fe_r1", "bound.lock")),
+              (r.returncode, r.stdout[-300:], sb.gmx()[:2]))
+
+    s6 = crafted(sb, "S6c", proto=WANT_ID)
     os.makedirs(os.path.join(s6, "job_run.lock"))
     touch(s6, "job_run.lock/owner", text=owner + "\n")
-    r = sb.job(s6, ("--cycle", "2"), GROSCORE_NUMCYCLES="2")
+    r = sb.job(s6, ("--prep", "1"), GROSCORE_NUMCYCLES="1")
     g = sb.gmx()
-    check("protocol_id.gs of this protocol: cycle 2 runs to its .done",
-          r.returncode == 0 and os.path.isfile(os.path.join(s6, "results_fe_c2.done"))
-          and fields(os.path.join(run, "results_fe.d", "S6c_c2.gs")) == 43,
+    check("protocol_id.gs of this protocol: --prep 1 runs to fe_r1/prep.done",
+          r.returncode == 0 and os.path.isfile(os.path.join(s6, "fe_r1", "prep.done"))
+          and "Repeat 1 prepared" in r.stdout, (r.returncode, r.stdout[-300:]))
+    check("  while a setup job held job_run.lock, which it left alone; no task lock left",
+          open(os.path.join(s6, "job_run.lock", "owner")).read().strip() == owner
+          and not os.path.exists(os.path.join(s6, "fe_r1", "prep.lock")))
+    mdpdir = os.path.join(sb.co, "settings", "amber19sb_opc3")
+    check("  the NVT ladder from emin_solv.gro, with new velocities",
+          any("-f %s/nvt_1.mdp -c emin_solv.gro" % mdpdir in l and "-o fe_r1/nvt_1 " in l
+              for l in grompps(sb, "")), grompps(sb, "nvt_1")[:1])
+    check("  the NPT from ./npt_eq_fe.mdp, on the end of nvt_5",
+          any("-f ./npt_eq_fe.mdp -c fe_r1/nvt_5.tpr -t fe_r1/nvt_5.cpt" in l
+              and "-o fe_r1/npt " in l for l in g), grompps(sb, "npt_eq")[:1])
+    chain = ["seed_eq"] + ["seed_" + l for l in STAGES]
+    check("  seed_eq from ./seed_eq_fe.mdp on the NPT, then each stage's seed on the one before",
+          any("-f ./seed_eq_fe.mdp -c fe_r1/npt.tpr -t fe_r1/npt.cpt" in l for l in g)
+          and all(any("-f fe_r1/%s.mdp -c fe_r1/%s.tpr -t fe_r1/%s.cpt" % (b, a, a) in l
+                      and "-o fe_r1/%s " % b in l for l in g)
+                  for a, b in zip(chain, chain[1:])), grompps(sb, "seed")[:3])
+    order = [next((k for k, l in enumerate(g) if "-o fe_r1/%s " % c in l), -1) for c in chain]
+    check("  in that order", -1 not in order and order == sorted(order), order)
+    bad_seed = []
+    for l in P.stage_legs():
+        p = os.path.join(s6, "fe_r1", "seed_%s.mdp" % l["name"])
+        sp = open(p).read() if os.path.isfile(p) else ""
+        sh = share[l["name"]]
+        nst = sh * P.SEED_FRAMES
+        if not (re.search(r"(?m)^nsteps\s+= %d$" % nst, sp) and re.search(r"(?m)^nstxout\s+= %d$" % sh, sp)
+                and re.search(r"(?m)^nstvout\s+= %d$" % sh, sp)
+                and re.search(r"(?m)^delta-lambda\s+= %.12e$" % (1.0 / nst), sp)
+                and re.search(r"(?m)^tinit\s+= 0$", sp)
+                and re.search(r"(?m)^init-lambda\s+= 0", sp)
+                and re.search(r"(?m)^pull-coord1-initB", sp)):
+            bad_seed.append(l["name"])
+    check("  every seed: nsteps = %d shares of ~%g ps / %d, one x/v frame per share, lambda 0 -> 1, "
+          "tinit 0, its stage's block" % (P.SEED_FRAMES, P.SEED_PS_PER_NM, P.SEED_FRAMES),
+          not bad_seed, bad_seed)
+    check("  and every seed's frames are counted (gmx check)",
+          all(any(x.startswith("check -f fe_r1/seed_%s.trr" % l) for x in g) for l in STAGES),
+          [x for x in g if x.startswith("check")][:3])
+    r = sb.job(s6, ("--prep", "1"), GROSCORE_NUMCYCLES="1")
+    check("  a second --prep 1 says it is prepared already, no gmx call",
+          r.returncode == 0 and "prepared already" in r.stdout and sb.gmx() == [], r.stdout[-200:])
+
+    r = sb.job(s6, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="1")
+    g = sb.gmx()
+    check("--leg unbindC 1: exit 0, its .done and its estimate",
+          r.returncode == 0 and os.path.isfile(os.path.join(s6, "fe_r1", "unbindC.done"))
+          and os.path.isfile(os.path.join(run, "results_fe.d", "S6c_r1_unbindC.gs")),
+          (r.returncode, r.stdout[-400:]))
+    ns = len(LAM["unbindC"])
+    frames = [int(float(x) * P.SEED_FRAMES + 0.5) for x in LAM["unbindC"]]
+    want_t = ["%.4f" % (f * share["unbindC"] * dt) for f in frames]
+    got_t = []
+    for k in range(ns):
+        m = [l for l in g if l.startswith("grompp") and "-o fe_r1/unbindC/s%02d/hremd.tpr" % k in l]
+        mm = re.search(r"-c fe_r1/seed_unbindC\.gro -t fe_r1/seed_unbindC\.trr -time (\S+)", m[0]) if m else None
+        got_t.append(mm.group(1) if mm else None)
+    check("  state k is grompp'd from the seed frame nearest its lambda (frames %s, -time %s)"
+          % (frames, ",".join(want_t)), got_t == want_t and frames[1] not in (0, P.SEED_FRAMES), got_t)
+    st_mdp = [open(os.path.join(s6, "fe_r1", "unbindC", "s%02d" % k, "hremd.mdp")).read()
+              for k in range(ns)]
+    check("  each state's mdp names its own init-lambda-state",
+          all(re.search(r"(?m)^init-lambda-state\s+= %d$" % k, t) for k, t in enumerate(st_mdp)),
+          [re.findall(r"(?m)^init-lambda-state.*$", t) for t in st_mdp])
+    ana = [l for l in sb.stubs() if l.startswith("fe_analysis.py")]
+    lc = P.leg("unbindC")
+    check("  the analysis gets the ladder, the lengths and the stage's span of the ramp",
+          len(ana) == 1 and "--leg unbindC" in ana[0] and "--repeat 1" in ana[0]
+          and "--equil-ps %g --prod-ps %g" % (P.LEG_EQUIL_PS, P.LEG_PROD_PS) in ana[0]
+          and "--lambdas %s" % " ".join(LAM["unbindC"]) in ana[0]
+          and "--span %.6g %.6g" % (lc["lam_from"], lc["lam_to"]) in ana[0]
+          and "--out ../results_fe.d/S6c_r1_unbindC.gs" in ana[0], ana)
+    check("  not archived (other legs are still to run), and nothing says it was",
+          os.path.isdir(s6) and "Not archived" not in r.stdout and "Archived" not in r.stdout,
+          r.stdout[-300:])
+    r = sb.job(s6, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="1")
+    g = sb.gmx()
+    check("--leg bound 1: every state grompp'd from the NPT, no --span",
+          r.returncode == 0
+          and all(any("-c fe_r1/npt.gro -t fe_r1/npt.cpt" in l and "-o fe_r1/bound/s%02d/hremd.tpr" % k in l
+                      for l in g) for k in range(len(LAM["bound"])))
+          and not [l for l in sb.stubs() if l.startswith("fe_analysis.py") and "--span" in l],
+          (r.returncode, grompps(sb, "bound")[:1]))
+    rest = [l for l in STAGES if l != "unbindC"]
+    for l in rest[:-1]:
+        r = sb.job(s6, ("--leg", l, "1"), GROSCORE_NUMCYCLES="1")
+    check("  every other stage but the last runs and leaves the structure a directory",
+          os.path.isdir(s6) and all(os.path.isfile(os.path.join(s6, "fe_r1", "%s.done" % l))
+                                    for l in rest[:-1]), ls(os.path.join(s6, "fe_r1"), 40))
+    r = sb.job(s6, ("--leg", rest[-1], "1"), GROSCORE_NUMCYCLES="1")
+    check("  and the task that completes the last leg archives the structure",
+          r.returncode == 0 and os.path.isfile(os.path.join(run, "S6c.tar.gz"))
+          and not os.path.isdir(s6) and "Archived S6c to S6c.tar.gz" in r.stdout,
           (r.returncode, r.stdout[-300:]))
-    check("  npt_c from ./npt_c_fe.mdp, boundrev2 from the end of holdfwd0",
-          any("-f ./npt_c_fe.mdp" in l and "-o npt_c2" in l for l in g)
-          and any("-c holdfwd0_2.tpr -t holdfwd0_2.cpt" in l and "-o boundrev2_2" in l
-                  for l in g), [l for l in g if "boundrev2_2" in l][:1])
-    check("  while a setup job held job_run.lock, which it left alone",
-          open(os.path.join(s6, "job_run.lock", "owner")).read().strip() == owner)
+
+    s6d = crafted(sb, "S6d", proto=WANT_ID)
+    # The wait is bounded here so that a regression shows as a failed check rather
+    # than a 6 h hang: with no fe_r1/ at all, take_lock cannot even create
+    # fe_r1/prep.lock, so wait_prep took that for a live preparation and waited out
+    # GROSCORE_SETUP_WAIT.
+    r = sb.job(s6d, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="1",
+               GROSCORE_SETUP_POLL="1", GROSCORE_SETUP_WAIT="3")
+    check("a leg without its preparation (no fe_r1/ yet): exit 1 at once, says so, "
+          "no gmx call, no lock left",
+          r.returncode == 1 and "Repeat 1 is not prepared" in r.stdout and sb.gmx() == []
+          and not os.path.exists(os.path.join(s6d, "fe_r1", "prep.lock"))
+          and not os.path.exists(os.path.join(s6d, "fe_r1", "bound.lock")),
+          (r.returncode, r.stdout[-300:]))
+    os.makedirs(os.path.join(s6d, "fe_r1"), exist_ok=True)
+    r = sb.job(s6d, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="1",
+               GROSCORE_SETUP_POLL="1", GROSCORE_SETUP_WAIT="3")
+    check("  with an fe_r1/ that holds no prep.done and no lock: the same, at once",
+          r.returncode == 1 and "Repeat 1 is not prepared" in r.stdout and "Waiting" not in r.stdout
+          and sb.gmx() == [] and not os.path.exists(os.path.join(s6d, "fe_r1", "prep.lock")),
+          (r.returncode, r.stdout[-300:]))
+    touch(s6d, "fe_r1/prep.lock/owner", text=owner + "\n")
+    r = sb.job(s6d, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="1",
+               GROSCORE_SETUP_POLL="1", GROSCORE_SETUP_WAIT="2")
+    check("  while a live task prepares it, the leg waits, then gives up: exit 1",
+          r.returncode == 1 and "Waiting for the preparation of repeat 1" in r.stdout
+          and "Timed out after" in r.stdout and sb.gmx() == []
+          and open(os.path.join(s6d, "fe_r1", "prep.lock", "owner")).read().strip() == owner,
+          (r.returncode, r.stdout[-300:]))
+    for args, want, rc in ((("--leg", "unbind", "1"), "'unbind' is not a leg of protocol", 1),
+                           (("--cycle", "3"), "--cycle belongs to the fe-1.5 protocol", 1),
+                           (("--prep", "0"), "requires a positive repeat number", 1),
+                           (("--prep", "3"), "Repeat 3 exceeds the 2 wanted", 0)):
+        r = sb.job(s6d, args, GROSCORE_NUMCYCLES="2")
+        check("%s: exit %d, '%s', no gmx call" % (" ".join(args), rc, want),
+              r.returncode == rc and want in r.stdout and sb.gmx() == [],
+              (r.returncode, r.stdout[-300:]))
 
     # -----------------------------------------------------------------------
     print("\n[7] an assembly failure stops the setup")
-    s7 = crafted(sb, "S7", v15=True, proto=None, setup_done=False, cycle1=False,
-                 cycle2_nptc=False, restraints=False)
+    s7 = crafted(sb, "S7", proto=None, setup_done=False, restraints=False)
     r = sb.job(s7, ("--setup",), ASSEMBLE_RC="1")
     check("assemble_frame.py exits 1: ASSEMBLE_FAIL, exit 0",
           r.returncode == 0 and sb.status("S7")[-1:] == ["ASSEMBLE_FAIL"]
@@ -528,11 +757,10 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # -----------------------------------------------------------------------
     print("\n[8] a make_boresch.py abort is reported by its reason")
-    s8 = crafted(sb, "S8", v15=True, proto=None, setup_done=False, cycle1=False,
-                 cycle2_nptc=False, restraints=False)
-    r = sb.job(s8, ("--setup",), MB_ABORT="NPT_C_MDP_MISSING")
-    check("the log names NPT_C_MDP_MISSING, not an anchor failure",
-          "make_boresch.py stopped with NPT_C_MDP_MISSING" in r.stdout
+    s8 = crafted(sb, "S8", proto=None, setup_done=False, restraints=False)
+    r = sb.job(s8, ("--setup",), MB_ABORT="LEG_MDP_MISSING")
+    check("the log names LEG_MDP_MISSING, not an anchor failure",
+          "make_boresch.py stopped with LEG_MDP_MISSING" in r.stdout
           and "anchor selection failed" not in r.stdout, r.stdout[-300:])
     check("  status BORESCH_FAIL, exit 0, no setup.done",
           r.returncode == 0 and sb.status("S8")[-1:] == ["BORESCH_FAIL"]
@@ -641,22 +869,144 @@ with tempfile.TemporaryDirectory() as tmp:
         f.write(gmx_orig)
 
     # -----------------------------------------------------------------------
-    print("\n[11] a complete row without its .done gets it")
-    # The row is written before the .done, so a task killed between them left a
-    # cycle that nothing marked done, and its structure was never archived.
-    s11 = crafted(sb, "S11", v15=True, proto=WANT_ID, cycle2_nptc=False)
-    os.makedirs(os.path.join(run, "results_fe.d"), exist_ok=True)
-    with open(os.path.join(run, "results_fe.d", "S11_c1.gs"), "w") as f:
-        f.write("S11 1 %s 1.5\n" % " ".join("1.0" for _ in P.works()))
-    r = sb.job(s11, ("--cycle", "1"))
-    check("--cycle 1: exit 0, results_fe_c1.done written, and said so",
-          r.returncode == 0 and os.path.isfile(os.path.join(s11, "results_fe_c1.done"))
-          and "Cycle 1: its row is complete; results_fe_c1.done written now." in r.stdout,
-          (r.returncode, r.stdout[-400:]))
-    check("  with no gmx call and no integration", sb.gmx() == []
-          and not [l for l in sb.stubs() if l.startswith("integrate")], (sb.gmx()[:2], sb.stubs()[:3]))
-    check("  cycle 2 is not done, so it is not archived, and nothing says it was",
-          os.path.isdir(s11) and "Not archived" not in r.stdout, r.stdout[-300:])
+    print("\n[11] a ladder is never continued, and an estimate is never skipped")
+    s11 = crafted(sb, "S11", proto=WANT_ID, prepared=True)
+    ladder(s11, 1, "bound")
+    r = sb.job(s11, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="2")
+    check("a finished ladder without its .done: estimated, .done written, exit 0",
+          r.returncode == 0 and os.path.isfile(os.path.join(s11, "fe_r1", "bound.done"))
+          and len([l for l in sb.stubs() if l.startswith("fe_analysis.py")]) == 1,
+          (r.returncode, r.stdout[-300:]))
+    check("  with no gmx call at all (nothing grompp'd, nothing run)", sb.gmx() == [], sb.gmx()[:3])
+    check("  and its states' dhdl.xvg gzipped",
+          all(os.path.isfile(os.path.join(s11, "fe_r1", "bound", "s%02d" % k, "dhdl.xvg.gz"))
+              for k in range(len(LAM["bound"]))), ls(os.path.join(s11, "fe_r1", "bound", "s00")))
+    r = sb.job(s11, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="2")
+    check("  a second task says it is done already, no estimate, no gmx call",
+          r.returncode == 0 and "done already" in r.stdout and sb.gmx() == []
+          and not [l for l in sb.stubs() if l.startswith("fe_analysis")], r.stdout[-200:])
+
+    s11b = crafted(sb, "S11b", proto=WANT_ID, prepared=True)
+    ladder(s11b, 1, "unbindC", finished=False)
+    touch(s11b, "fe_r1/unbindC/s01/LEFT_BY_THE_DEAD_RUN")
+    r = sb.job(s11b, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2", HREMD_FAIL="1")
+    g = sb.gmx()
+    ns = len(LAM["unbindC"])
+    check("an unfinished ladder is removed and run again from step 0, twice, then fails",
+          r.returncode == 1 and len([l for l in g if l.startswith("mpirun")]) == 2
+          and len(grompps(sb, "-o fe_r1/unbindC/")) == 2 * ns
+          and "running it again from step 0" in r.stdout
+          and "no complete ladder after 2 attempt(s)" in r.stdout,
+          (r.returncode, len([l for l in g if l.startswith("mpirun")]),
+           len(grompps(sb, "-o fe_r1/unbindC/")), r.stdout[-400:]))
+    check("  nothing of the dead run survives, and no .done, no estimate, no lock",
+          not os.path.exists(os.path.join(s11b, "fe_r1", "unbindC", "s01", "LEFT_BY_THE_DEAD_RUN"))
+          and not os.path.exists(os.path.join(s11b, "fe_r1", "unbindC.done"))
+          and not [l for l in sb.stubs() if l.startswith("fe_analysis")]
+          and not os.path.exists(os.path.join(s11b, "fe_r1", "unbindC.lock")), ls(os.path.join(s11b, "fe_r1"), 20))
+    r = sb.job(s11b, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2", GROSCORE_LEG_RETRIES="3",
+               HREMD_FAIL="1")
+    check("  GROSCORE_LEG_RETRIES=3 makes three attempts",
+          r.returncode == 1 and len([l for l in sb.gmx() if l.startswith("mpirun")]) == 3
+          and "after 3 attempt(s)" in r.stdout, (r.returncode, r.stdout[-200:]))
+
+    s11c = crafted(sb, "S11c", proto=WANT_ID, prepared=True)
+    ladder(s11c, 1, "bound")
+    r = sb.job(s11c, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="2", ANALYSIS_RC="1")
+    check("an estimate that fails: exit 1, says so, no .done, the states kept",
+          r.returncode == 1 and "could not estimate it" in r.stdout
+          and not os.path.exists(os.path.join(s11c, "fe_r1", "bound.done"))
+          and os.path.isfile(os.path.join(s11c, "fe_r1", "bound", "s00", "hremd.gro"))
+          and os.path.isfile(os.path.join(s11c, "fe_r1", "bound", "s00", "dhdl.xvg")),
+          (r.returncode, r.stdout[-300:]))
+
+    s11d = crafted(sb, "S11d", proto=WANT_ID, prepared=True)
+    touch(s11d, "lambda_schedule.gs", text=SCHED_TEXT.replace(
+        "bound 3 1.0 1.0 stub 0.000000 0.300000 1.000000", "bound 1 0 0 stub 0.000000"))
+    r = sb.job(s11d, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="2")
+    check("a ladder of fewer than two states is refused, no gmx call",
+          r.returncode == 1 and "lambda_schedule.gs gives it 1 states" in r.stdout and sb.gmx() == [],
+          (r.returncode, r.stdout[-300:]))
+
+    s11e = crafted(sb, "S11e", proto=WANT_ID)
+    r = sb.job(s11e, ("--prep", "1"), GROSCORE_NUMCYCLES="2", FAKE_FRAMES="3")
+    check("a seeding pull with too few frames: --prep fails, no prep.done",
+          r.returncode == 1 and "seed_unbindA.trr holds 3 frames, not %d" % NFRAMES in r.stdout
+          and not os.path.exists(os.path.join(s11e, "fe_r1", "prep.done"))
+          and not os.path.exists(os.path.join(s11e, "fe_r1", "seed_unbindB.tpr")),
+          (r.returncode, r.stdout[-300:]))
+
+    # -----------------------------------------------------------------------
+    print("\n[12] a GROMACS without pull-coordN-initB is refused")
+    s12 = crafted(sb, "S12", proto=WANT_ID)
+    r = sb.job(s12, ("--prep", "1"), GROSCORE_NUMCYCLES="2", FAKE_NO_INITB="1")
+    g = sb.gmx()
+    check("--prep: seed_eq (stage A's block at lambda 0) stops on the unknown-key warning, exit 1",
+          r.returncode == 1 and "does not know pull-coordN-initB" in r.stdout
+          and "merge_requests/6572" in r.stdout
+          and "Repeat 1 FAILED in its equilibration" in r.stdout, (r.returncode, r.stdout[-400:]))
+    check("  the NPT before it ran, seed_eq never ran and kept no tpr, no prep.done",
+          any("-o fe_r1/npt " in l for l in g)
+          and not [l for l in g if l.startswith("mdrun") and "seed_" in l]
+          and not os.path.exists(os.path.join(s12, "fe_r1", "seed_eq.tpr"))
+          and not os.path.exists(os.path.join(s12, "fe_r1", "prep.done")),
+          ([l for l in g if "seed_" in l][:3], ls(os.path.join(s12, "fe_r1"), 40)))
+    s12b = crafted(sb, "S12b", proto=WANT_ID, prepared=True)
+    r = sb.job(s12b, ("--leg", "unbindA", "1"), GROSCORE_NUMCYCLES="2", FAKE_NO_INITB="1")
+    check("--leg of a stage: stops at its first state's grompp, no mpirun, no states left",
+          r.returncode == 1 and "does not know pull-coordN-initB" in r.stdout
+          and not [l for l in sb.gmx() if l.startswith("mpirun")]
+          and not os.path.exists(os.path.join(s12b, "fe_r1", "unbindA"))
+          and not os.path.exists(os.path.join(s12b, "fe_r1", "unbindA.lock")),
+          (r.returncode, r.stdout[-300:]))
+    r = sb.job(s12b, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="2", FAKE_NO_INITB="1")
+    check("  the bound leg, whose block moves no reference, runs on it",
+          r.returncode == 0 and os.path.isfile(os.path.join(s12b, "fe_r1", "bound.done")),
+          (r.returncode, r.stdout[-300:]))
+
+    # -----------------------------------------------------------------------
+    print("\n[13] OpenMP threads per rank: fill what the leg may use, at most 4, at least 1")
+    with open(os.path.join(sb.bin, "srun"), "w") as f:
+        f.write('#!/bin/bash\necho "srun c=${SRUN_CPUS_PER_TASK:-unset} $*" >> "$GMXLOG"\n'
+                '[[ "$1" == -n ]] && shift 2\nexec "$@"\n')
+    os.chmod(os.path.join(sb.bin, "srun"), 0o755)
+    s13 = crafted(sb, "S13", proto=WANT_ID, prepared=True)
+
+    def launch(leg, **extra):
+        r = sb.job(s13, ("--leg", leg, "1"), GROSCORE_NUMCYCLES="2", **extra)
+        m = [l for l in sb.gmx() if l.startswith(("mpirun ", "srun "))]
+        nt = re.search(r" -ntomp (\d+)\b", m[0]) if len(m) == 1 else None
+        note = [l.strip() for l in r.stdout.splitlines() if "OpenMP:" in l]
+        return r, (int(nt.group(1)) if nt else None), (m[0] if m else ""), (note[0] if note else "")
+
+    def fit(cpus, ns):
+        """The largest c <= 4 at which every node holds its ranks, else 1."""
+        return next((c for c in (4, 3, 2) if sum(n // c for n in cpus) >= ns), 1)
+
+    n = {l: len(LAM[l]) for l in LAM}
+    r, nt, line, note = launch("unbindA", GROSCORE_LEG_THREADS="5")
+    check("local runner grants 5 threads to %d ranks: -ntomp %d, and the log says so"
+          % (n["unbindA"], fit([5], n["unbindA"])),
+          r.returncode == 0 and nt == fit([5], n["unbindA"]) and nt > 1
+          and "of the 5 CPU thread(s) the local runner granted" in note, (nt, note, r.stdout[-300:]))
+    r, nt, line, note = launch("bound", GROSCORE_LEG_THREADS="48")
+    check("  48 threads for %d ranks: capped at -ntomp 4" % n["bound"],
+          r.returncode == 0 and nt == 4, (nt, note))
+    r, nt, line, note = launch("unbindB", GROSCORE_LEG_THREADS="1")
+    check("  1 thread for %d ranks: -ntomp 1, oversubscribed, and the log says so" % n["unbindB"],
+          r.returncode == 0 and nt == 1 and "oversubscribed" in note, (nt, note))
+    r, nt, line, note = launch("unbindC", SLURM_JOB_ID="13", SLURM_JOB_CPUS_PER_NODE="3(x2)",
+                               GROSCORE_MPIRUN="srun")
+    want = fit([3, 3], n["unbindC"])
+    check("SLURM, 2 nodes of 3 CPUs, %d ranks: -ntomp %d, not 6 // %d = 2, since one node "
+          "would hold 2 ranks of 2 threads" % (n["unbindC"], want, n["unbindC"]),
+          r.returncode == 0 and nt == want == 1 and n["unbindC"] == 3
+          and "the SLURM allocation holds" in note, (nt, note))
+    check("  and srun is given -c %d through SRUN_CPUS_PER_TASK" % want,
+          line.startswith("srun c=%d -n %d " % (want, n["unbindC"])), line)
+    r, nt, line, note = launch("unbindE", GROSCORE_LEG_THREADS="8", GROSCORE_HREMD_NTOMP="3")
+    check("GROSCORE_HREMD_NTOMP=3 wins over the grant", r.returncode == 0 and nt == 3
+          and "(GROSCORE_HREMD_NTOMP)" in note, (nt, note))
 
 print()
 if failures:

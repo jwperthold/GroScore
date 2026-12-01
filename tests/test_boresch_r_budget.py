@@ -31,6 +31,9 @@ WHAT IS PINNED:
       which also keyed the groups by seed, accepts r 0.663 nm with a snapshot r of
       0.998: both then stop with BORESCH_R_TOO_LARGE (1.920 and 1.998 nm).
 
+The budget is R_LIMIT_FRAC (0.6, room for the interface springs) times the pull
+limit, 0.49 times the shortest box vector.
+
 Fails on the first v1.5 round (BORESCH_R_TOO_LARGE in [2]) and passes now.
 
 Standalone, no pytest: python3 tests/test_boresch_r_budget.py
@@ -160,7 +163,7 @@ def run(box_l):
                  M=np.repeat(np.diag([12.0] * 3)[None], len(FRAMES), 0))
         for f in ("rep1.xtc", "rep1.tpr"):
             open(os.path.join(d, f), "w").close()
-        for m in sorted({l["mdp"] for l in P.legs()}) + ["npt_c_fe.mdp"]:
+        for m in P.block_mdps():
             shutil.copy(os.path.join(TPL, m), d)
         open(os.path.join(d, "wrap.py"), "w").write(WRAP)
         r = subprocess.run([sys.executable, "wrap.py", UTILS, "-f", "f.gro", "-m", "chain_map.gs",
@@ -181,7 +184,7 @@ def run(box_l):
 
 
 def budget(box_l):
-    return 0.6 * 0.49 * box_l
+    return 0.6 * 0.49 * box_l            # R_LIMIT_FRAC * PULL_LIMIT
 
 
 def accepted(err):
@@ -210,8 +213,8 @@ check("on measured anchors, not the burial heuristic",
 check("the search reports the combinations it turned away and the accepted triad's "
       "two r", acc is not None, err[-300:])
 if acc:
-    check("ensemble r %.3f + 1.0 and snapshot r %.3f + 1.0 both within %.3f nm"
-          % (acc[0], acc[1], B), max(acc) + P.PULL_DIST <= B)
+    check("ensemble r %.3f + %g and snapshot r %.3f + %g both within %.3f nm"
+          % (acc[0], P.PULL_DIST, acc[1], P.PULL_DIST, B), max(acc) + P.PULL_DIST <= B)
 r0 = float(an.get("r0_release_nm", "nan"))
 check("r0_release %.3f nm within the budget, and the gate fired" % r0,
       r0 <= B and "POSE GATE - r:" in err)
