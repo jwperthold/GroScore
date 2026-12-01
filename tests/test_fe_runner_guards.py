@@ -63,7 +63,7 @@ control flow, in seconds.
 
 Standalone, no pytest: python3 tests/test_fe_runner_guards.py
 """
-import json, os, re, shutil, subprocess, sys, tarfile, tempfile, time
+import json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JOB = os.path.join(ROOT, "job_fe.run")
@@ -117,6 +117,11 @@ case "$sub" in
     fi
     if [[ -n "$out" ]]; then [[ "$out" == *.tpr ]] || out="$out.tpr"; echo "fake tpr" > "$out"; fi ;;
   mdrun)
+    # FAKE_PROBE_SLEEP: every probe NPT runs that long (a TERM ends it), so a test can
+    # catch the replicas while they run side by side.
+    if [[ -n "$FAKE_PROBE_SLEEP" && "$deffnm" == npt_probe* ]]; then
+      echo "$$" > "$deffnm.fakepid"; sleep "$FAKE_PROBE_SLEEP" & wait $!; exit 1
+    fi
     if [[ -n "$deffnm" ]]; then
       echo "fake cpt" > "$deffnm.cpt"; echo "fake gro" > "$deffnm.gro"; echo "fake trr" > "$deffnm.trr"
       # without -dhdl, mdrun -deffnm writes dH/dlambda to <deffnm>.xvg
@@ -857,11 +862,15 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a probe replica that dies twice: PROBE_FAIL, 'runs npt_probe3 again from step 0'",
           sb.status("PB")[-1:] == ["PROBE_FAIL"] and "runs npt_probe3 again from step 0" in r.stdout,
           (sb.status("PB"), r.stdout[-300:]))
+    check("  the replicas run side by side: 1, 2, 4 and 5 finish beside the failing 3",
+          all(os.path.isfile(os.path.join(sbb, "npt_probe%d.gro" % k)) for k in (1, 2, 4, 5))
+          and not os.path.isfile(os.path.join(sbb, "npt_probe3.gro"))
+          and "Probe replicas 1-5 side by side" in r.stdout, r.stdout[-400:])
     touch(sbb, ".p3_ok", text="")
     r = sb.job(sbb, ("--setup",))
     p3 = [l for l in sb.gmx() if l.startswith("mdrun") and "-deffnm npt_probe3" in l]
-    check("  the re-run runs replica 3 again from step 0 (no -cpi), re-runs neither 1 nor 2",
-          "Restart recovery" not in r.stdout and replica_runs() == ["npt_probe3", "npt_probe4", "npt_probe5"]
+    check("  the re-run runs replica 3 again from step 0 (no -cpi), and no other",
+          "Restart recovery" not in r.stdout and replica_runs() == ["npt_probe3"]
           and p3 and not [l for l in p3 if "-cpi" in l], (replica_runs(), p3))
     check("  and completes the setup", "Setup complete for PB" in r.stdout and r.returncode == 0,
           (r.returncode, r.stdout[-300:]))
@@ -984,15 +993,15 @@ with tempfile.TemporaryDirectory() as tmp:
         return next((c for c in (4, 3, 2) if sum(n // c for n in cpus) >= ns), 1)
 
     n = {l: len(LAM[l]) for l in LAM}
-    r, nt, line, note = launch("unbindA", GROSCORE_LEG_THREADS="5")
+    r, nt, line, note = launch("unbindA", GROSCORE_JOB_THREADS="5")
     check("local runner grants 5 threads to %d ranks: -ntomp %d, and the log says so"
           % (n["unbindA"], fit([5], n["unbindA"])),
           r.returncode == 0 and nt == fit([5], n["unbindA"]) and nt > 1
           and "of the 5 CPU thread(s) the local runner granted" in note, (nt, note, r.stdout[-300:]))
-    r, nt, line, note = launch("bound", GROSCORE_LEG_THREADS="48")
+    r, nt, line, note = launch("bound", GROSCORE_JOB_THREADS="48")
     check("  48 threads for %d ranks: capped at -ntomp 4" % n["bound"],
           r.returncode == 0 and nt == 4, (nt, note))
-    r, nt, line, note = launch("unbindB", GROSCORE_LEG_THREADS="1")
+    r, nt, line, note = launch("unbindB", GROSCORE_JOB_THREADS="1")
     check("  1 thread for %d ranks: -ntomp 1, oversubscribed, and the log says so" % n["unbindB"],
           r.returncode == 0 and nt == 1 and "oversubscribed" in note, (nt, note))
     r, nt, line, note = launch("unbindC", SLURM_JOB_ID="13", SLURM_JOB_CPUS_PER_NODE="3(x2)",
@@ -1004,9 +1013,60 @@ with tempfile.TemporaryDirectory() as tmp:
           and "the SLURM allocation holds" in note, (nt, note))
     check("  and srun is given -c %d through SRUN_CPUS_PER_TASK" % want,
           line.startswith("srun c=%d -n %d " % (want, n["unbindC"])), line)
-    r, nt, line, note = launch("unbindE", GROSCORE_LEG_THREADS="8", GROSCORE_HREMD_NTOMP="3")
+    r, nt, line, note = launch("unbindE", GROSCORE_JOB_THREADS="8", GROSCORE_HREMD_NTOMP="3")
     check("GROSCORE_HREMD_NTOMP=3 wins over the grant", r.returncode == 0 and nt == 3
           and "(GROSCORE_HREMD_NTOMP)" in note, (nt, note))
+
+    # -----------------------------------------------------------------------
+    print("\n[14] the probe replicas run side by side, at most 4 OpenMP threads each")
+    s14 = sb.struct("S14")
+    r = sb.job(s14, ("--setup",), GROSCORE_JOB_THREADS="12", GROSCORE_NT="12")
+    g = sb.gmx()
+    npt = [l for l in g if l.startswith("mdrun") and "-deffnm npt_probe" in l]
+    check("granted 12 threads for %d replicas: each NPT runs -ntmpi 1 -ntomp 2" % P.N_PROBES,
+          r.returncode == 0 and len(npt) == P.N_PROBES
+          and all("-ntmpi 1 -ntomp 2 " in l for l in npt), npt)
+    check("  and the log says so",
+          "Probe replicas 1-%d side by side, 2 OpenMP thread(s) each, 10 for %d simulation(s) "
+          "of the 12 CPU thread(s) the local runner granted" % (P.N_PROBES, P.N_PROBES) in r.stdout,
+          [l for l in r.stdout.splitlines() if "Probe replicas" in l])
+    em = [l for l in g if l.startswith("mdrun") and "-deffnm emin" in l]
+    check("  a single mdrun (the minimisations) of a job given 12 threads runs -ntomp 4",
+          em and all("-ntmpi 1 -ntomp 4 " in l for l in em), em)
+    check("  each replica's output is in its own probe<rep>.out",
+          all(os.path.isfile(os.path.join(s14, "probe%d.out" % k)) for k in range(1, P.N_PROBES + 1)),
+          sorted(f for f in os.listdir(s14) if f.startswith("probe")))
+
+    s14b = sb.struct("S14b")
+    sb.reset_logs()
+    p = subprocess.Popen(["bash", "./job.run", "--setup"], cwd=s14b,
+                         env=sb.env(GROSCORE_JOB_THREADS="20", FAKE_PROBE_SLEEP="60"),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    pids = []
+    for _ in range(600):
+        pids = [f for f in os.listdir(s14b) if f.endswith(".fakepid")]
+        if len(pids) == P.N_PROBES:
+            break
+        time.sleep(0.1)
+    check("all %d probe NPTs run at once (%d seen)" % (P.N_PROBES, len(pids)),
+          len(pids) == P.N_PROBES, pids)
+    stub = [int(open(os.path.join(s14b, f)).read()) for f in pids]
+    p.send_signal(signal.SIGTERM)
+    try:
+        out, _ = p.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        p.kill(); out, _ = p.communicate()
+    alive = []
+    for pid in stub:
+        try:
+            os.kill(pid, 0); alive.append(pid)
+        except OSError:
+            pass
+    check("TERM to the setup: it exits 143 within a minute", p.returncode == 143,
+          (p.returncode, out[-300:]))
+    check("  every replica's mdrun has stopped", not alive, alive)
+    check("  and job_run.lock is released", not os.path.exists(os.path.join(s14b, "job_run.lock")),
+          os.listdir(s14b)[:20])
 
 print()
 if failures:

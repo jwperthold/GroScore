@@ -235,8 +235,9 @@ check("run_config.gs records protocol_id %s" % CUR, cfg_of(run).get("protocol_id
 check("and says so", "Recorded FE protocol %s" % CUR in p.stdout)
 check("setup, then per repeat its preparation and its %d legs" % len(LEGS),
       scripts(calls) == chain("FRESH", (1, 2)), scripts(calls))
-check("  the setup first, without a dependency",
-      call_of(calls, "setup_FRESH.run") == "--parsable slurm_fe/setup_FRESH.run", calls[:1])
+check("  the setup first, without a dependency, one task with a CPU per probe replica",
+      call_of(calls, "setup_FRESH.run") == "--parsable --ntasks=1 --cpus-per-task=%d "
+      "slurm_fe/setup_FRESH.run" % P.N_PROBES, calls[:1])
 check("  each preparation after the setup, each leg after its preparation (afterany)",
       all("--dependency=afterany:4242" in call_of(calls, s) for s in scripts(calls)[1:]), calls)
 leg_calls = [c for c in calls if "/leg_" in c]

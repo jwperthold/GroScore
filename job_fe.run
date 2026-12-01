@@ -1,7 +1,16 @@
 #!/bin/bash
 #
 
+# OPENMP THREADS. No simulation of this script runs more than MAX_NTOMP OpenMP
+# threads per rank (USER 2026-12-01). A single mdrun (the minimisations, a
+# preparation's NVT, NPT and seeding pulls) runs nt of them: the threads the job was
+# given (GROSCORE_NT from the local runner, else SLURM_CPUS_PER_TASK), at most
+# MAX_NTOMP, as one thread-MPI rank. Where several run at once (the probe replicas,
+# the ranks of a ladder) they share the CPU threads the job may use, job_cpus below.
+MAX_NTOMP=4
 nt=${GROSCORE_NT:-${SLURM_CPUS_PER_TASK:-${SLURM_NTASKS:-4}}}
+[[ "$nt" =~ ^[1-9][0-9]*$ ]] || nt=1
+(( nt > MAX_NTOMP )) && nt=$MAX_NTOMP
 
 # Local multi-GPU mode (groscore_fe.py --run-local): utils/local_runner.py runs
 # many cycles side by side on one workstation and pins each of them to a single
@@ -12,6 +21,48 @@ GPUOPT=""
 if [[ -n "${GROSCORE_GPU_ID:-}" ]]; then
   GPUOPT="-gpu_id $GROSCORE_GPU_ID -pin off"
 fi
+
+# CPU THREADS OF SIMULATIONS RUN AT ONCE. The probe replicas of the setup and the
+# ranks of a ladder fill the CPU threads the job may use, at up to MAX_NTOMP each:
+# fit_ntomp N (job_cpus on stdin) gives the largest c <= MAX_NTOMP for which every
+# node holds its share of the N simulations at c threads each (the sum over nodes of
+# floor(threads / c) is at least N), else 1. Only more simulations than threads
+# oversubscribe the CPU, at 1 thread each, and the job log says so. The threads the
+# job may use (job_cpus, one number per node):
+#   --run-local      GROSCORE_JOB_THREADS, the share local_runner.py granted the job
+#                    (the free threads, less what the jobs ready beside it need)
+#   SLURM            the job's allocation, SLURM_JOB_CPUS_PER_NODE ("16(x2),8")
+#   by hand          every CPU thread of this machine (nproc, OMP_NUM_THREADS aside)
+job_cpus() {
+  if [[ "${GROSCORE_JOB_THREADS:-}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "$GROSCORE_JOB_THREADS"
+  elif [[ -n "${SLURM_JOB_ID:-}" && -n "${SLURM_JOB_CPUS_PER_NODE:-}" ]]; then
+    tr ',' '\n' <<< "$SLURM_JOB_CPUS_PER_NODE" \
+      | sed -E 's/^([0-9]+)\(x([0-9]+)\)$/\1 \2/; s/^([0-9]+)$/\1 1/' \
+      | awk 'NF == 2 {for (i = 0; i < $2; i++) printf "%d ", $1} END {print ""}'
+  else
+    env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc
+  fi
+}
+job_cpus_source() {
+  if [[ "${GROSCORE_JOB_THREADS:-}" =~ ^[1-9][0-9]*$ ]]; then echo "the local runner granted"
+  elif [[ -n "${SLURM_JOB_ID:-}" && -n "${SLURM_JOB_CPUS_PER_NODE:-}" ]]; then echo "the SLURM allocation holds"
+  else echo "this machine has"
+  fi
+}
+fit_ntomp() {
+  local c
+  c=$(awk -v n="$1" -v cap=$MAX_NTOMP '
+    {for (c = cap; c > 1; c--) {s = 0; for (i = 1; i <= NF; i++) s += int($i / c)
+                                if (s >= n) {print c; exit}}
+     print 1; exit}')
+  [[ "$c" =~ ^[1-9][0-9]*$ ]] || c=1
+  echo "$c"
+}
+# The log line of such a group: ntomp_note N C CPUS -> "C OpenMP thread(s) each, ..."
+ntomp_note() {
+  echo "$2 OpenMP thread(s) each, $(($1 * $2)) for $1 simulation(s) of the $3 CPU thread(s) $(job_cpus_source)$( (( $1 * $2 > $3 )) && echo "; more simulations than threads, so the CPU is oversubscribed")"
+}
 
 # Execution mode. groscore_fe.py submits the setup and, per repeat, a preparation
 # and one replica-exchange job per leg, so the legs of every repeat run side by side
@@ -470,7 +521,7 @@ run_leg_mdrun() {
     return 1
   fi
   while [[ $i -le $tries ]]; do
-    run_bg timeout -s 9 "$tmo" gmx mdrun -nt $nt $GPUOPT -deffnm "$out" "$@"
+    run_bg timeout -s 9 "$tmo" gmx mdrun -ntmpi 1 -ntomp $nt $GPUOPT -deffnm "$out" "$@"
     [[ -f "${out}.gro" ]] && return 0
     if [[ $i -lt $tries ]]; then
       echo "  leg $out did not finish (attempt $i of $tries); retrying from step 0."
@@ -1531,7 +1582,7 @@ with open('$CUTOUT_PDB', 'w') as f:
       gmx grompp -f $MDP_DIR/emin_vac.mdp -c conf_vacbox.gro -o emin_vac -maxwarn 2
     fi
     if [[ ! -f emin_vac.gro ]]; then
-      run_bg gmx mdrun -nt $nt $GPUOPT -deffnm emin_vac
+      run_bg gmx mdrun -ntmpi 1 -ntomp $nt $GPUOPT -deffnm emin_vac
     fi
     # Guard: if vacuum grompp/mdrun did not produce emin_vac.gro, stage 0 failed
     # (e.g. topology/coordinate mismatch). Do NOT fall through to the entangled-loop
@@ -1600,11 +1651,11 @@ with open('$CUTOUT_PDB', 'w') as f:
         fi
         if [[ ! -f emin_probe_sd.gro ]]; then
           gmx grompp -r solv_ions_probe.gro -f $MDP_DIR/emin_solv.mdp -c solv_ions_probe.gro -p topol_probe.top -o emin_probe_sd -maxwarn 2
-          run_bg gmx mdrun -nt $nt $GPUOPT -deffnm emin_probe_sd
+          run_bg gmx mdrun -ntmpi 1 -ntomp $nt $GPUOPT -deffnm emin_probe_sd
         fi
         if [[ ! -f emin_probe.gro ]]; then
           gmx grompp -r solv_ions_probe.gro -f $MDP_DIR/emin_solv_cg.mdp -c emin_probe_sd.gro -p topol_probe.top -o emin_probe -maxwarn 2
-          run_bg gmx mdrun -nt $nt $GPUOPT -deffnm emin_probe
+          run_bg gmx mdrun -ntmpi 1 -ntomp $nt $GPUOPT -deffnm emin_probe
         fi
         if [[ ! -f emin_probe.gro ]]; then
           echo "Stage 0 failed: probe minimisation produced no emin_probe.gro."
@@ -1637,9 +1688,19 @@ with open('$CUTOUT_PDB', 'w') as f:
         # its .gro, gets a tpr built anew and runs from step 0 (run_leg_mdrun), like
         # every cycle leg: a stage that died is never continued, and nothing is
         # started from it. A stage that fails twice stops the setup as PROBE_FAIL.
-        PROBE_TRAJ=(); PROBE_TPR=()
-        for rep in $(seq 1 $N_PROBES); do
-          prev=emin_probe
+        #
+        # THE REPLICAS RUN SIDE BY SIDE (USER 2026-12-01), each its own chain of
+        # stages (probe_chain), all of them inside one background job of this script
+        # (probe_pool under run_bg): the lock records that job as the running leg, and
+        # INT or TERM reach every replica, each chain stopping its own mdrun. They
+        # share the CPU threads of the job's first node at up to MAX_NTOMP each
+        # (fit_ntomp; with --run-local the runner grants the setup threads for
+        # N_PROBES simulations) and, with --run-local, the run's GPUs in turn. Each
+        # chain writes its grompp and mdrun output to probe<rep>.out. A replica that
+        # fails stops the setup as PROBE_FAIL once the others have finished, so a
+        # re-run keeps every replica that completed.
+        probe_chain() {
+          local rep=$1 prev=emin_probe pstage pout
           for pstage in nvt_1 nvt_2 nvt_3 nvt_4 nvt_5 npt; do
             pout=${pstage}_probe${rep}
             if [[ ! -f ${pout}.gro ]]; then
@@ -1655,16 +1716,54 @@ with open('$CUTOUT_PDB', 'w') as f:
               # lost replica used to cost. npt_probe runs 20 ns, hence 600m.
               run_leg_mdrun ${pout} $([[ "$pstage" == "npt" ]] && echo 600m || echo 60m) || true
             fi
-            if [[ ! -f ${pout}.gro ]]; then
-              echo "Stage 0 failed: probe replica $rep did not finish ${pstage} (no ${pout}.gro)."
-              echo "  Re-running this structure keeps the finished replicas and stages and runs ${pout} again from step 0."
-              echo $STRUCT_ID "PROBE_FAIL" >> ../results_0.gs
-              exit 0
-            fi
+            [[ -f ${pout}.gro ]] || return 1
             prev=${pout}
+          done
+          return 0
+        }
+        probe_pool() {
+          local rep g pids=() ids=() rc=0 p
+          trap 'kill -TERM "${pids[@]}" 2>/dev/null; wait; exit 143' TERM
+          trap 'kill -TERM "${pids[@]}" 2>/dev/null; wait; exit 130' INT
+          IFS=, read -r -a ids <<< "${GROSCORE_GPU_IDS:-}"
+          for rep in $(seq 1 $N_PROBES); do
+            g=""
+            [[ ${#ids[@]} -gt 0 ]] && g=${ids[$(( (rep - 1) % ${#ids[@]} ))]}
+            # The chain records no leg in the locks (the pool is the leg), runs
+            # PROBE_NT threads, pins nothing, and stops its own mdrun on INT/TERM.
+            ( JOB_LOCK=""; TASK_LOCK=""; nt=$PROBE_NT
+              if [[ -n "$g" ]]; then GPUOPT="-gpu_id $g -pin off"; elif [[ -z "$GPUOPT" ]]; then GPUOPT="-pin off"; fi
+              trap 'stop_leg; exit 143' TERM
+              trap 'stop_leg; exit 130' INT
+              echo "===== probe replica $rep, $(date '+%F %T'), $nt OpenMP thread(s), ${GPUOPT} ====="
+              probe_chain $rep ) >> probe${rep}.out 2>&1 &
+            pids+=($!)
+          done
+          for p in "${pids[@]}"; do wait "$p" || rc=1; done
+          return $rc
+        }
+        PROBE_CPUS=$(job_cpus | awk '{print $1 + 0}')
+        PROBE_NT=$(echo "$PROBE_CPUS" | fit_ntomp $N_PROBES)
+        echo "Probe replicas 1-$N_PROBES side by side, $(ntomp_note $N_PROBES $PROBE_NT $PROBE_CPUS); output in probe<rep>.out."
+        run_bg probe_pool
+        PROBE_TRAJ=(); PROBE_TPR=(); PROBE_BAD=0
+        for rep in $(seq 1 $N_PROBES); do
+          for pstage in nvt_1 nvt_2 nvt_3 nvt_4 nvt_5 npt; do
+            pout=${pstage}_probe${rep}
+            if [[ ! -f ${pout}.gro ]]; then
+              echo "Stage 0 failed: probe replica $rep did not finish ${pstage} (no ${pout}.gro). probe${rep}.out ends:"
+              tail -n 4 probe${rep}.out 2>/dev/null | sed 's/^/    /'
+              echo "  Re-running this structure keeps the finished replicas and stages and runs ${pout} again from step 0."
+              PROBE_BAD=1
+              break
+            fi
           done
           PROBE_TRAJ+=(npt_probe${rep}.xtc); PROBE_TPR+=(npt_probe${rep}.tpr)
         done
+        if [[ $PROBE_BAD -eq 1 ]]; then
+          echo $STRUCT_ID "PROBE_FAIL" >> ../results_0.gs
+          exit 0
+        fi
         # Replica 1 is the structure the restraint set is BUILT on -- which pairs
         # are contacts, which residues are anchors. Where each one SITS is the
         # pooled average, which is the part that was a lottery before.
@@ -1791,14 +1890,14 @@ with open('$CUTOUT_PDB', 'w') as f:
         gmx grompp -r solv_ions.gro -f $MDP_DIR/emin_solv.mdp -c solv_ions.gro -o emin_solv_sd -maxwarn 2
       fi
       if [[ ! -f emin_solv_sd.gro ]]; then
-        run_bg gmx mdrun -nt $nt $GPUOPT -deffnm emin_solv_sd
+        run_bg gmx mdrun -ntmpi 1 -ntomp $nt $GPUOPT -deffnm emin_solv_sd
       fi
       # Conjugate gradient refinement (resolves clashes that SD can't escape)
       if [[ ! -f emin_solv.tpr ]]; then
         gmx grompp -r solv_ions.gro -f $MDP_DIR/emin_solv_cg.mdp -c emin_solv_sd.gro -o emin_solv -maxwarn 2
       fi
       if [[ ! -f emin_solv.gro ]]; then
-        run_bg gmx mdrun -nt $nt $GPUOPT -deffnm emin_solv
+        run_bg gmx mdrun -ntmpi 1 -ntomp $nt $GPUOPT -deffnm emin_solv
       fi
     elif [[ "$et" == "1" ]]; then
       echo "after equilibration entangled loops were found."
@@ -2126,8 +2225,10 @@ REPLEX_STEPS=$(awk -v p="$FE_REPLEX_PS" -v d="$DT" 'BEGIN{printf "%d", p / d + 0
 # to every other (calc-lambda-neighbors = -1). That needs an MPI build of GROMACS
 # (thread-MPI cannot run several simulations), named by GROSCORE_GMX_MPI (default
 # gmx_mpi), and its launcher, GROSCORE_MPIRUN (default srun under SLURM, mpirun
-# otherwise), which gets '-n <states>'. Each rank runs hremd_ntomp OpenMP threads
-# (below). GPUs: under SLURM mdrun spreads
+# otherwise), which gets '-n <states>'. Each rank runs hremd_ntomp NS OpenMP threads:
+# GROSCORE_HREMD_NTOMP when set, else fit_ntomp over job_cpus (top of this file), and
+# srun is given -c explicitly (SRUN_CPUS_PER_TASK), so each rank is bound to as many
+# CPUs as it runs threads. GPUs: under SLURM mdrun spreads
 # the ranks over the GPUs the job was given; with --run-local, GROSCORE_GPU_IDS
 # (all of the run's GPUs, comma-separated) or GROSCORE_GPU_ID is passed as -gpu_id.
 # GROMACS runs the update on the CPU under replica exchange.
@@ -2141,47 +2242,11 @@ elif [[ -n "${SLURM_JOB_ID:-}" ]]; then
 else
   MPIRUN="mpirun"
 fi
-# OPENMP THREADS PER RANK. A ladder fills the CPU threads it may use, at most
-# HREMD_MAX_NTOMP per rank: hremd_ntomp NS gives the largest c <= 4 for which every
-# node holds its ranks at c threads each (the sum over nodes of floor(threads / c)
-# is at least NS), else 1. Only a ladder with more ranks than threads oversubscribes,
-# at 1 thread per rank. The threads it may use (leg_cpus, one number per node):
-#   --run-local      GROSCORE_LEG_THREADS, the share local_runner.py granted the leg
-#                    (the free threads, less what the jobs ready beside it need)
-#   SLURM            the job's allocation, SLURM_JOB_CPUS_PER_NODE ("16(x2),8"); srun
-#                    is given -c explicitly (SRUN_CPUS_PER_TASK), so each rank is
-#                    bound to as many CPUs as it runs threads
-#   by hand          every CPU thread of this machine (nproc, OMP_NUM_THREADS aside)
-# GROSCORE_HREMD_NTOMP, when set, is used as it is.
-HREMD_MAX_NTOMP=4
-leg_cpus() {
-  if [[ "${GROSCORE_LEG_THREADS:-}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "$GROSCORE_LEG_THREADS"
-  elif [[ -n "${SLURM_JOB_ID:-}" && -n "${SLURM_JOB_CPUS_PER_NODE:-}" ]]; then
-    tr ',' '\n' <<< "$SLURM_JOB_CPUS_PER_NODE" \
-      | sed -E 's/^([0-9]+)\(x([0-9]+)\)$/\1 \2/; s/^([0-9]+)$/\1 1/' \
-      | awk 'NF == 2 {for (i = 0; i < $2; i++) printf "%d ", $1} END {print ""}'
-  else
-    env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc
-  fi
-}
-leg_cpus_source() {
-  if [[ "${GROSCORE_LEG_THREADS:-}" =~ ^[1-9][0-9]*$ ]]; then echo "the local runner granted"
-  elif [[ -n "${SLURM_JOB_ID:-}" && -n "${SLURM_JOB_CPUS_PER_NODE:-}" ]]; then echo "the SLURM allocation holds"
-  else echo "this machine has"
-  fi
-}
 hremd_ntomp() {
-  local c
   if [[ -n "${GROSCORE_HREMD_NTOMP:-}" ]]; then
     echo "$GROSCORE_HREMD_NTOMP"; return 0
   fi
-  c=$(leg_cpus | awk -v ns="$1" -v cap=$HREMD_MAX_NTOMP '
-    {for (c = cap; c > 1; c--) {s = 0; for (i = 1; i <= NF; i++) s += int($i / c)
-                                if (s >= ns) {print c; exit}}
-     print 1; exit}')
-  [[ "$c" =~ ^[1-9][0-9]*$ ]] || c=1
-  echo "$c"
+  job_cpus | fit_ntomp "$1"
 }
 HREMD_GPUOPT=""
 if [[ -n "${GROSCORE_GPU_IDS:-}" ]]; then
@@ -2447,8 +2512,8 @@ do_leg() {
       if [[ -n "${GROSCORE_HREMD_NTOMP:-}" ]]; then
         echo "  OpenMP: $ntomp thread(s) per rank (GROSCORE_HREMD_NTOMP)."
       else
-        cpus=$(leg_cpus | awk '{for (i = 1; i <= NF; i++) s += $i} END {print s + 0}')
-        echo "  OpenMP: $ntomp thread(s) per rank, $((ns * ntomp)) for $ns rank(s) of the $cpus CPU thread(s) $(leg_cpus_source)$( [[ $((ns * ntomp)) -gt $cpus ]] && echo "; more ranks than threads, so the CPU is oversubscribed")."
+        cpus=$(job_cpus | awk '{for (i = 1; i <= NF; i++) s += $i} END {print s + 0}')
+        echo "  OpenMP: one rank per state, $(ntomp_note $ns $ntomp $cpus)."
       fi
       echo "  $MPIRUN -n $ns $GMX_MPI mdrun -multidir <$ns states> -replex $REPLEX_STEPS -ntomp $ntomp $HREMD_GPUOPT ${MDRUN_EXTRA[*]}"
       run_bg timeout -k 300 -s TERM "${GROSCORE_HREMD_TIMEOUT:-72h}" \

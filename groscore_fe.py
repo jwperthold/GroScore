@@ -94,10 +94,12 @@ parser.add_argument('--jobs-per-gpu', dest='jobs_per_gpu', type=int, default=8, 
                          "A leg job occupies one slot per lambda state; one that is larger than "
                          "the pool runs alone. 0 starts every job at once.")
 parser.add_argument('--threads-per-job', dest='threads_per_job', type=int, default=1, metavar='N',
-                    help="CPU threads per local job other than a leg, and under SLURM the "
-                         "CPUs a leg job asks for per rank (default: 1). A leg fills the CPU "
-                         "threads it may use, at most 4 per rank: with --run-local those the "
-                         "runner grants it, under SLURM its allocation.")
+                    help="OpenMP threads of a single simulation (a preparation's NVT, NPT "
+                         "and seeding), at most 4 (default: 1); under SLURM also the CPUs a "
+                         "setup asks for per probe replica and a leg per rank. The probe "
+                         "replicas and a leg's ranks fill the CPU threads they may use, at most "
+                         "4 each: with --run-local those the runner grants, under SLURM the "
+                         "allocation.")
 parser.add_argument('--restart', action='store_true',
                     help="Submit again for an existing run: re-queues missing or failed "
                          "preparations and legs and, with a larger -n, adds repeats.")
@@ -118,8 +120,16 @@ if args.ngpus and not args.run_local:
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "utils"))
 import fe_protocol as P
-from local_runner import launch_local, print_local_status
+from local_runner import launch_local, print_local_status, MAX_NTOMP
 import slurm_settings
+
+# No simulation runs more than MAX_NTOMP OpenMP threads (USER 2026-12-01), so neither
+# a local job nor a rank under SLURM is given more.
+if args.threads_per_job > MAX_NTOMP:
+  print("--threads-per-job %d: at most %d OpenMP threads per simulation, so %d is used."
+        % (args.threads_per_job, MAX_NTOMP, MAX_NTOMP))
+  args.threads_per_job = MAX_NTOMP
+args.threads_per_job = max(1, args.threads_per_job)
 
 RUN_CONFIG = "run_config.gs"
 DEFAULT_NUMRUNS = P.DEFAULT_REPEATS
@@ -672,8 +682,12 @@ def setup_and_submit(structids, structchains):
       ex.append("--dependency=afterany:%s" % dep)
     return sbatch_parsable(path, ex)
 
+  def setup_extra():
+    # One task with --threads-per-job CPUs for each probe replica, which run side by side.
+    return ["--ntasks=1", "--cpus-per-task=%d" % (P.N_PROBES * args.threads_per_job)]
+
   def leg_extra(nstates):
-    ex = ["--ntasks=%d" % nstates, "--cpus-per-task=%d" % max(1, args.threads_per_job)]
+    ex = ["--ntasks=%d" % nstates, "--cpus-per-task=%d" % args.threads_per_job]
     if args.leg_gpus:
       ex.append("--gres=gpu:%d" % args.leg_gpus)
     return ex
@@ -739,12 +753,16 @@ def setup_and_submit(structids, structchains):
     setup_dep = None
     if not setup_ok:
       if args.run_local:
+        # The setup runs its N_PROBES probe replicas side by side: as many slots and
+        # a grant of CPU threads for them.
         local_jobs.append({"name": "setup_%s" % sid, "dir": sid, "argv": ["./job.run", "--setup"],
-                           "archive": "%s.tar.gz" % sid, "log": "job_local.out"})
+                           "archive": "%s.tar.gz" % sid, "log": "job_local.out",
+                           "slots": P.N_PROBES, "gpu_all": True})
         setup_dep = "setup_%s" % sid
       else:
         setup_dep = slurm_job(os.path.join("slurm_fe", "setup_%s.run" % sid), "fesetup_%s" % sid,
-                              extract_snippet(sid) + "cd %s || exit 1\n./job.run --setup\n" % sid)
+                              extract_snippet(sid) + "cd %s || exit 1\n./job.run --setup\n" % sid,
+                              extra=setup_extra())
       counts["setup"] += 1
     reps = sorted({r for r, _ in todo})
     for r in reps:

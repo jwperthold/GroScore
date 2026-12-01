@@ -27,18 +27,20 @@
 #     larger than the whole pool runs alone, once nothing else runs. A job with
 #     "gpu_all" sees every GPU of the run (GROSCORE_GPU_IDS), across which mdrun
 #     spreads its ranks itself.
-#   * CPU threads of a leg ("gpu_all"). The runner keeps a budget of the machine's
-#     CPU threads (those this process may run on; "cpu_threads" in the job file
-#     overrides). Every other job counts its "threads" against it. A leg of n ranks
-#     is granted as many of the free threads as it can use, at most LEG_MAX_NTOMP
-#     per rank, less one thread per rank of each job that is ready now and would
-#     fit into the slots left over, so the first leg does not take the threads its
-#     neighbours need. The grant goes to the job as GROSCORE_LEG_THREADS, and
-#     job_fe.run gives each rank floor(grant / ranks) OpenMP threads, between 1 and
-#     4. A leg starts only when at least one thread per rank is free, unless
-#     nothing else runs: only a leg with more ranks than the CPU has threads
-#     oversubscribes it, at one thread per rank. Other jobs are counted but never
-#     held back by the budget, so the classic engine runs as before.
+#   * CPU threads of a job of several simulations ("gpu_all": a GroScore-FE leg,
+#     one rank per lambda state, or a setup, one probe replica per slot). The
+#     runner keeps a budget of the machine's CPU threads (those this process may
+#     run on; "cpu_threads" in the job file overrides). Every other job counts its
+#     "threads" against it. A job of n simulations is granted as many of the free
+#     threads as it can use, at most MAX_NTOMP per simulation, less one thread per
+#     simulation of each job that is ready now and would fit into the slots left
+#     over, so the first one does not take the threads its neighbours need. The
+#     grant goes to the job as GROSCORE_JOB_THREADS, and job_fe.run gives each
+#     simulation the largest share of it up to MAX_NTOMP OpenMP threads, at least
+#     1. Such a job starts only when at least one thread per simulation is free,
+#     unless nothing else runs: only a job with more simulations than the CPU has
+#     threads oversubscribes it, at one thread each. Other jobs are counted but
+#     never held back by the budget, so the classic engine runs as before.
 
 import argparse, glob, json, os, shutil, signal, subprocess, sys, tarfile, threading, time
 
@@ -46,7 +48,7 @@ PID_FILE    = "local_runner.pid"
 JOB_FILE    = "local_jobs.json"
 LOG_FILE    = "local_runner.log"
 STATUS_FILE = "local_status.gs"
-LEG_MAX_NTOMP = 4          # OpenMP threads per rank of a leg, at most (job_fe.run caps the same)
+MAX_NTOMP = 4          # OpenMP threads per simulation, at most (job_fe.run caps the same)
 
 #------------------------------------------------------
 
@@ -141,8 +143,8 @@ def launch_local(jobs, ngpus, jobs_per_gpu, threads_per_job, rundir="."):
   legs = any(j.get("gpu_all") for j in jobs)
   print("Started local runner (pid %d): %d job(s) over %d GPU(s), %d concurrent, "
         "%d thread(s) each%s." % (proc.pid, len(jobs), ngpus, slots, threads_per_job,
-                                  ", legs sharing the %d CPU threads (at most %d per rank)"
-                                  % (cpu_threads(), LEG_MAX_NTOMP) if legs else ""))
+                                  ", legs and setups sharing the %d CPU threads (at most %d per simulation)"
+                                  % (cpu_threads(), MAX_NTOMP) if legs else ""))
   print("Progress: %s and %s" % (LOG_FILE, STATUS_FILE))
   return True
 
@@ -217,8 +219,9 @@ class Job:
   archive: tarball to unpack if `dir` does not exist
   log:     file inside `dir` that receives stdout/stderr
   slots:   how many worker slots the job occupies (default 1)
-  gpu_all: give the job every GPU of the run (GROSCORE_GPU_IDS) as well, and a
-           grant of CPU threads (GROSCORE_LEG_THREADS) for its `slots` ranks
+  gpu_all: a job of `slots` simulations at once (an FE leg's ranks, a setup's
+           probe replicas): give it every GPU of the run (GROSCORE_GPU_IDS) and a
+           grant of CPU threads (GROSCORE_JOB_THREADS) for them
   """
 
   def __init__(self, spec):
@@ -281,13 +284,13 @@ class Runner:
 
   def _fits(self, job):
     """Whether job's slots are free now; one larger than the pool runs alone. A leg
-    also needs one free CPU thread per rank, unless nothing else runs."""
+    also needs one free CPU thread per simulation, unless nothing else runs."""
     if not (self.used == 0 or self.used + min(job.weight, self.slots) <= self.slots):
       return False
     return not job.gpu_all or self.running == 0 or self.cpus - self.tused >= job.weight
 
   def _ready_need(self, room):
-    """CPU threads (one per rank, or a job's "threads") of the pending jobs that are
+    """CPU threads (one per simulation, or a job's "threads") of the pending jobs that are
     ready now and fit, in queue order, into `room` free slots. Caller holds cond."""
     need = 0
     for i in range(self.cursor, len(self.jobs)):
@@ -311,7 +314,7 @@ class Runner:
     if free < n:                  # nothing else runs (_fits): more ranks than threads
       return max(1, free)
     keep = self._ready_need(self.slots - self.used - min(n, self.slots))
-    return min(LEG_MAX_NTOMP * n, max(n, free - keep))
+    return min(MAX_NTOMP * n, max(n, free - keep))
 
   def _next_runnable(self):
     """First pending job whose dependencies have all finished and whose slots are
@@ -391,8 +394,8 @@ class Runner:
     if job.gpu_all:
       # Every GPU of the run, for the ranks of a replica-exchange leg to spread over.
       env["GROSCORE_GPU_IDS"] = ",".join(str(g) for g in range(self.ngpus))
-      # The CPU threads its ranks share; job_fe.run turns them into -ntomp.
-      env["GROSCORE_LEG_THREADS"] = str(job.grant)
+      # The CPU threads its simulations share; job_fe.run turns them into -ntomp.
+      env["GROSCORE_JOB_THREADS"] = str(job.grant)
     env.update(job.env)
 
     try:
@@ -452,7 +455,7 @@ class Runner:
         self.tused += job.grant
       self.say("%s: started on GPU %d (slot %d)%s"
                % (job.name, gpu, slot,
-                  ", %d CPU thread(s) for %d rank(s)" % (job.grant, job.weight)
+                  ", %d CPU thread(s) for %d simulation(s)" % (job.grant, job.weight)
                   if job.gpu_all else ""))
 
       # Whatever happens, the job must reach a terminal state and the slot must be

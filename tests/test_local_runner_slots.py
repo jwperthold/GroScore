@@ -10,7 +10,7 @@ real runner on job lists of jobs that record when they start and end:
   [2] a job larger than the pool runs ALONE, once nothing else runs, and does not
       deadlock the queue.
   [3] "gpu_all" hands the job every GPU of the run (GROSCORE_GPU_IDS) and its grant
-      of CPU threads (GROSCORE_LEG_THREADS); an ordinary job gets neither.
+      of CPU threads (GROSCORE_JOB_THREADS); an ordinary job gets neither.
   [4] launch_local sizes the pool by the jobs' slots, not their number: one 5-slot
       job on 1 GPU x 8 is a pool of 5, not of 1.
   [5] the CPU-thread budget of the legs: a leg alone gets up to 4 threads per rank
@@ -36,7 +36,7 @@ def check(name, ok, detail=""):
 
 JOB = """#!/bin/bash
 echo "start $1 $(date +%s.%N)" >> ../events.txt
-echo "env $1 ${GROSCORE_GPU_IDS:-none} ${GROSCORE_LEG_THREADS:-none}" >> ../events.txt
+echo "env $1 ${GROSCORE_GPU_IDS:-none} ${GROSCORE_JOB_THREADS:-none}" >> ../events.txt
 sleep $2
 echo "end $1 $(date +%s.%N)" >> ../events.txt
 """

@@ -468,12 +468,16 @@ first invocation `groscore_fe.py` records `-n`, `-ff`, `--temp`,
 `--cutout`/`--no-cutout`, `--ligand-param`/`--no-ligand-param`, `--sum-k` and
 `--sd-max` in `run_config.gs`, and every later invocation in the directory takes
 them from there. Per structure it submits a setup job (`job_fe.run --setup`: stage
-0, five probe replicas, `make_boresch.py`), per repeat a preparation
+0, five probe replicas side by side, `make_boresch.py`), per repeat a preparation
 (`job_fe.run --prep R`: NVT ladder, 5 ns NPT, then a seeding pull through each
 ramp stage in turn, whose frames start that stage's states) and one job per leg
 (`job_fe.run --leg bound|unbindA|...|unbindI R`), each after the one it needs. A leg job asks
-SLURM for one task per lambda state; `--leg-gpus N` sets its GPUs. With
-`--run-local` a leg occupies one slot per state and sees every GPU.
+SLURM for one task per lambda state, a setup job for one task with
+`--threads-per-job` CPUs per probe replica; `--leg-gpus N` sets a leg's GPUs. With
+`--run-local` a leg occupies one slot per state and a setup one per probe replica,
+and both see every GPU. No simulation runs more than 4 OpenMP threads:
+`--threads-per-job` (at most 4) sets those of a single one, while the probe replicas
+and a leg's ranks share the CPU threads they may use, at most 4 each.
 
 **MPI GROMACS.** A ladder runs as one MPI job, which thread-MPI cannot do: the legs
 need an MPI build of GROMACS (`GROSCORE_GMX_MPI`, default `gmx_mpi`) and its
