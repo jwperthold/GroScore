@@ -62,12 +62,17 @@ control flow, in seconds.
       stage A's block) and a stage ladder, with a message naming the change, before
       anything runs on it; the bound leg, which moves no reference, runs.
 
- [15] AN UNFINISHED LADDER GOES ON FROM THE CHECKPOINT ITS STATES SHARE (USER
-      2026-12-02), and a hung one is stopped. hremd.cpt when every state's names
-      the same step, else hremd_prev.cpt (the newer set removed first), with every
-      hremd.log cut back to the offset the checkpoint recorded and no grompp; from
-      step 0 when neither set is shared, when the ladder's mdp is not the one the
-      task would write, or when the continuation before made no progress. The
+ [15] AN UNFINISHED LADDER GOES ON FROM THE CHECKPOINTS OF ITS STATES (USER
+      2026-12-02), and a hung one is stopped. The newest set that goes together:
+      one step in every state, or a split set (3001/3050) with no collective step
+      between, read from the tpr (not across one, 3000/3050); each state's
+      hremd.cpt or hremd_prev.cpt (renamed to hremd.cpt), every hremd.log cut back
+      to the offset its checkpoint recorded, no grompp. From step 0 only before
+      the first checkpoint or when the ladder's mdp is not the one the task would
+      write; checkpoints with no set that goes together fail the leg with its
+      states kept, and a continuation that wrote no newer checkpoint goes on from
+      the same one again, the leg then failing with its states kept. An
+      mdrun of an earlier run still working in a state is killed first. The
       watchdog stops a run whose states write no output for
       GROSCORE_HREMD_STALL minutes and leaves no mdrun behind.
 
@@ -106,11 +111,12 @@ def check(name, ok, detail=""):
 FAKE_GMX = r"""#!/bin/bash
 echo "$*" >> "$GMXLOG"
 sub=$1; shift
-out=""; deffnm=""; dhdl=""; pf=""; chk=""; cpt=""
+out=""; deffnm=""; dhdl=""; pf=""; chk=""; cpt=""; tpr=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out=$2; shift ;;
     -cp) cpt=$2; shift ;;
+    -s) tpr=$2; shift ;;
     -deffnm) deffnm=$2; shift ;;
     -dhdl) dhdl=$2; shift ;;
     -pf) pf=$2; shift ;;
@@ -145,8 +151,10 @@ case "$sub" in
     n=${FAKE_FRAMES:-@NFRAMES@}
     echo "Item        #frames Timestep (ps)"; echo "Coords          ${n:-0}    2000" ;;
   pdb2gmx) [[ -n "$out" ]] && echo "fake gro" > "$out"; echo "fake top" > topol.top ;;
-  # A fake checkpoint is already the text gmx dump -cp prints.
-  dump) [[ -n "$cpt" && -f "$cpt" ]] && cat "$cpt" ;;
+  # A fake checkpoint is already the text gmx dump -cp prints; gmx dump -s prints
+  # FAKE_TPR_DUMP (nothing when unset, as of a tpr it cannot read).
+  dump) [[ -n "$cpt" && -f "$cpt" ]] && cat "$cpt"
+        [[ -n "$tpr" ]] && printf '%s' "$FAKE_TPR_DUMP" ;;
   *) [[ -n "$out" ]] && echo "fake $sub" > "$out" ;;
 esac
 exit 0
@@ -1092,7 +1100,7 @@ with tempfile.TemporaryDirectory() as tmp:
           os.listdir(s14b)[:20])
 
     # -----------------------------------------------------------------------
-    print("\n[15] an unfinished ladder goes on from the checkpoint its states share")
+    print("\n[15] an unfinished ladder goes on from the checkpoints of its states")
     KEPT = "log up to the checkpoint\n"
     STALE = "written after it by the run that died\n"
 
@@ -1136,32 +1144,96 @@ with tempfile.TemporaryDirectory() as tmp:
     check("every state at one step in hremd.cpt: continued from it, no grompp, .done",
           r.returncode == 0 and len(m) == 1 and m[0].endswith("-cpi hremd.cpt")
           and not grompps(sb, "fe_r1/unbindC/")
-          and "continuing it from hremd.cpt (step 2000, 8.000000 ps), which all %d states share" % ns15
-          in r.stdout and "left unfinished by an earlier task" in r.stdout
+          and "continuing it from the checkpoints of step 2000 (8.000000 ps):" in r.stdout
+          and "hremd.cpt of %d state(s), hremd_prev.cpt of 0." % ns15 in r.stdout
+          and "left unfinished by an earlier task" in r.stdout
           and os.path.isfile(os.path.join(s15, "fe_r1", "unbindC.done")),
           (r.returncode, m, r.stdout[-400:]))
     check("  every hremd.log cut back to the checkpoint's offset before mdrun appended",
           logs == [KEPT + "continued from hremd.cpt\n"] * ns15, logs[:1])
 
+    # A rank of the dead run still working in a state (an mdrun whose cwd is s00) is
+    # killed before the continuation; a process there that is no mdrun is left alone.
+    s15r = dead("S15r", hremd_cpt=[2000] * ns15)
+    d0, d1 = (os.path.join(s15r, "fe_r1", "unbindC", "s%02d" % k) for k in (0, 1))
+    rank = subprocess.Popen(["gmx_mpi mdrun -multidir", "600"], executable="/bin/sleep", cwd=d0)
+    other = subprocess.Popen(["sleep", "600"], cwd=d1)
+    try:
+        r = sb.job(s15r, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2")
+        time.sleep(0.2)
+        m = mpiruns()
+        check("a rank of the dead run still in a state: killed, then continued from hremd.cpt",
+              r.returncode == 0 and rank.poll() == -signal.SIGKILL
+              and "1 mdrun process(es) of an earlier run still work in fe_r1/unbindC" in r.stdout
+              and "(pid %d); stopping them with KILL." % rank.pid in r.stdout
+              and len(m) == 1 and m[0].endswith("-cpi hremd.cpt"),
+              (r.returncode, rank.poll(), m, r.stdout[-500:]))
+        check("  a process in a state that is no mdrun is left alone", other.poll() is None,
+              other.poll())
+    finally:
+        for p in (rank, other):
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
     s15b = dead("S15b", hremd_cpt=[2000] + [2001] * (ns15 - 1), hremd_prev=[1000] * ns15)
     r = sb.job(s15b, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2")
     m = mpiruns()
     sd = [os.path.join(s15b, "fe_r1", "unbindC", "s%02d" % k) for k in range(ns15)]
-    check("hremd.cpt split over two steps: continued from hremd_prev.cpt, no grompp",
-          r.returncode == 0 and len(m) == 1 and m[0].endswith("-cpi hremd_prev.cpt")
-          and not grompps(sb, "fe_r1/unbindC/") and "(step 1000, 4.000000 ps)" in r.stdout,
+    check("hremd.cpt split, the tpr unreadable (asks for one step): from hremd_prev.cpt, no grompp",
+          r.returncode == 0 and len(m) == 1 and m[0].endswith("-cpi hremd.cpt")
+          and not grompps(sb, "fe_r1/unbindC/")
+          and "of step 1000 (4.000000 ps):" in r.stdout
+          and "hremd.cpt of 0 state(s), hremd_prev.cpt of %d." % ns15 in r.stdout,
           (r.returncode, m, r.stdout[-400:]))
-    check("  the split hremd.cpt removed, hremd_prev.cpt kept",
-          not any(os.path.exists(os.path.join(d, "hremd.cpt")) for d in sd)
-          and all(os.path.isfile(os.path.join(d, "hremd_prev.cpt")) for d in sd), ls(sd[0], 12))
+    check("  each state's split hremd.cpt removed, its hremd_prev.cpt now named hremd.cpt",
+          not any(os.path.exists(os.path.join(d, "hremd_prev.cpt")) for d in sd)
+          and all("step = 1000\n" in open(os.path.join(d, "hremd.cpt")).read() for d in sd),
+          ls(sd[0], 12))
 
     s15c = dead("S15c", hremd_cpt=[2000] + [2001] * (ns15 - 1), hremd_prev=[None] + [1000] * (ns15 - 1))
     r = sb.job(s15c, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2")
     m = mpiruns()
-    check("neither set shared: removed and run from step 0 (grompp of every state, no -cpi)",
+    check("checkpoints, but no set that goes together: fails, nothing run, states kept",
+          r.returncode == 1 and not m and not grompps(sb, "fe_r1/unbindC/")
+          and "no set\n  of them mdrun could go on from together" in r.stdout
+          and "remove fe_r1/unbindC/ to run it from step 0." in r.stdout
+          and os.path.isfile(os.path.join(s15c, "fe_r1", "unbindC", "s01", "hremd.cpt")),
+          (r.returncode, m, r.stdout[-400:]))
+
+    # A split set as mdrun writes it (the replicas that swapped one step after the
+    # exchange, the others at the next search) goes together when no exchange or
+    # inter-simulation signal lies between; read from the tpr: nstglobalcomm 5
+    # (nstcalcenergy 100, nsttcouple 5, nstpcouple 20), signals every 200 steps,
+    # exchanges every -replex, so every collective step is a multiple of 100 here.
+    TPR = ("   nstcalcenergy                  = 100\n   tcoupl                         = V-rescale\n"
+           "   nsttcouple                     = 5\n   pcoupl                         = C-rescale\n"
+           "   nstpcouple                     = 20\n")
+    half = ns15 // 2
+    s15g = dead("S15g", hremd_cpt=[3001] * half + [3050] * (ns15 - half), hremd_prev=[1000] * ns15)
+    r = sb.job(s15g, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2", FAKE_TPR_DUMP=TPR)
+    m = mpiruns()
+    logs = [open(os.path.join(s15g, "fe_r1", "unbindC", "s%02d" % k, "hremd.log")).read()
+            for k in range(ns15)]
+    check("a split set with no collective step between (3001, 3050): continued from it",
+          r.returncode == 0 and len(m) == 1 and m[0].endswith("-cpi hremd.cpt")
+          and "of step 3001-3050 (12.004000 ps):" in r.stdout and "(A split set:" in r.stdout
+          and "hremd.cpt of %d state(s), hremd_prev.cpt of 0." % ns15 in r.stdout
+          and logs == [KEPT + "continued from hremd.cpt\n"] * ns15,
+          (r.returncode, m, r.stdout[-500:], logs[:1]))
+    s15i = dead("S15i", hremd_cpt=[3000] * half + [3050] * (ns15 - half), hremd_prev=[1000] * ns15)
+    r = sb.job(s15i, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2", FAKE_TPR_DUMP=TPR)
+    check("  but not across one (3000, 3050: the signal at 3000 runs in some only): hremd_prev.cpt",
+          r.returncode == 0 and "of step 1000 (4.000000 ps):" in r.stdout
+          and "hremd_prev.cpt of %d." % ns15 in r.stdout, (r.returncode, r.stdout[-400:]))
+
+    s15h = dead("S15h")
+    r = sb.job(s15h, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2")
+    m = mpiruns()
+    check("no checkpoint yet: removed and run from step 0 (grompp of every state, no -cpi)",
           r.returncode == 0 and len(m) == 1 and "-cpi" not in m[0]
           and len(grompps(sb, "-o fe_r1/unbindC/")) == ns15
-          and "with no checkpoint all %d states share" % ns15 in r.stdout,
+          and "before its first checkpoint; running it again from step 0." in r.stdout,
           (r.returncode, m, r.stdout[-400:]))
 
     s15d = dead("S15d", hremd_cpt=[2000] * ns15)
@@ -1176,12 +1248,17 @@ with tempfile.TemporaryDirectory() as tmp:
     s15e = dead("S15e", hremd_cpt=[2000] * ns15)
     r = sb.job(s15e, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2", HREMD_FAIL="1")
     m = mpiruns()
-    check("a continuation that made no progress: the next attempt starts from step 0",
-          r.returncode == 1 and len(m) == 2 and m[0].endswith("-cpi hremd.cpt")
-          and "-cpi" not in m[1] and len(grompps(sb, "-o fe_r1/unbindC/")) == ns15
-          and "made no progress from step 2000; running it again from step 0" in r.stdout
+    check("a continuation that wrote no newer checkpoint: the next attempt goes on from it again",
+          r.returncode == 1 and len(m) == 2 and all(c.endswith("-cpi hremd.cpt") for c in m)
+          and not grompps(sb, "fe_r1/unbindC/")
+          and "wrote no checkpoint after step 2000 (it hung or stopped" in r.stdout
           and "no complete ladder after 2 attempt(s)" in r.stdout,
           (r.returncode, m, r.stdout[-500:]))
+    check("  and the leg fails with its states kept, saying how to start from step 0",
+          os.path.isfile(os.path.join(s15e, "fe_r1", "unbindC", "s00", "hremd.cpt"))
+          and "Its states and checkpoints are kept" in r.stdout
+          and "remove fe_r1/unbindC/ to run it from step 0 instead." in r.stdout,
+          (ls(os.path.join(s15e, "fe_r1", "unbindC", "s00"), 12), r.stdout[-400:]))
 
     s15f = crafted(sb, "S15f", proto=WANT_ID, prepared=True)
     t0 = time.time()

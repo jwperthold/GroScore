@@ -2459,10 +2459,13 @@ ladder_done() {
 
 # AN UNFINISHED LADDER GOES ON FROM ITS CHECKPOINT (USER 2026-12-02; until then every
 # attempt started from step 0, so a ladder that hung after 5 of 12 ns lost them).
-# It goes on only when it is this leg's ladder as this task would build it
-# (ladder_matches) and its states share a checkpoint (ladder_checkpoint); otherwise it
-# is removed and run from step 0 as before. Every other run of this file (probe,
-# preparation) still never continues.
+# It goes on when it is this leg's ladder as this task would build it
+# (ladder_matches) and its states hold a set of checkpoints mdrun can go on from
+# together (ladder_checkpoint). A ladder built for another preparation or template,
+# or one that died before its first checkpoint, is removed and run from step 0; one
+# that holds checkpoints but no such set is never removed (the task fails, and says
+# how to start it from step 0). Every other run of this file (probe, preparation)
+# still never continues.
 #
 # ladder_matches LD NS MDP RD: every state's directory holds its tpr and the very mdp
 # this task would write (same template, same init-lambda-state, so the same lambdas
@@ -2481,36 +2484,77 @@ ladder_matches() {
   return 0
 }
 
-# ladder_checkpoint LD NS prints "<file> <step> <time_ps>" of the newest checkpoint
-# every state holds at one and the same step: hremd.cpt, else hremd_prev.cpt; nothing
-# (status 1) when neither is shared. mdrun checkpoints all replicas at one step,
-# except when that step follows an exchange: the replicas that swapped search for
+# WHICH CHECKPOINTS GO TOGETHER. mdrun checkpoints the replicas at one step, except
+# when the signal falls on an exchange step: the replicas that swapped search for
 # neighbours, and so checkpoint, one step after it, the others at the next regular
-# search (2KTF stage I: 6 states at step 1240001, 12 at 1240050). The set before such
-# a split is whole. GROMACS itself would accept the split set; this asks for more.
-cpt_field() {    # cpt_field FILE: "<step> <time> <log offset>" from gmx dump -cp
+# search (2KTF stage I: 6 states at step 1240001, 12 at 1240050). Such a split set
+# is as good as a whole one. The simulations of a ladder meet only at its exchanges
+# (every -replex steps) and its inter-simulation signals (every nstSignalComm steps:
+# 200 rounded up to a multiple of nstglobalcomm, the common divisor of nstcalcenergy,
+# nsttcouple and nstpcouple; md.cpp, md_support.cpp), so replicas that start at
+# different steps run the same collectives in the same order whenever no such step
+# lies between their starts; mdrun itself checks only that their first exchange
+# step agrees (replicaexchange.cpp). ladder_unit LD prints U, the gcd of -replex and
+# nstSignalComm read from state 0's tpr (1 when it cannot be read, which asks for one
+# and the same step), and a set goes together when every state's step has the same
+# ceil(step / U) and the same simulation part. Until 2026-12-02 the runner asked for
+# one and the same step: on a hang of 2KTF stage I (checkpoints every 5 min) both of
+# the last two sets were most likely split, and the ladder, 9.4 ns of 18 states, was
+# removed and started again from step 0.
+cpt_field() {    # cpt_field FILE: "<step> <time> <log offset> <part>" from gmx dump -cp
   gmx dump -cp "$1" 2>/dev/null | awk '
-    /^step = /{s = $3} /^t = /{t = $3}
+    /^step = /{s = $3} /^t = /{t = $3} /^simulation part # = /{p = $5}
     /^output filename = /{n = $4}
     n == "hremd.log" && /^file_offset_high = /{h = $3}
     n == "hremd.log" && /^file_offset_low = /{l = $3; if (l < 0) l += 4294967296; o = h * 4294967296 + l; n = ""}
-    END {if (s != "") printf "%s %s %.0f\n", s, t, o}'
+    END {if (s != "") printf "%s %s %.0f %d\n", s, t, o, p}'
 }
+ladder_unit() {
+  gmx dump -s $1/s00/hremd.tpr 2>/dev/null | awk -v rx=$REPLEX_STEPS '
+    function gcd(a, b,   r) { while (b > 0) { r = a % b; a = b; b = r } return a }
+    $1 == "nstcalcenergy" && nce == "" {nce = $3}
+    $1 == "tcoupl" && tc == "" {tc = $3}  $1 == "nsttcouple" && ntc == "" {ntc = $3}
+    $1 == "pcoupl" && pc == "" {pc = $3}  $1 == "nstpcouple" && npc == "" {npc = $3}
+    END {
+      g = 0
+      if (nce > 0) g = gcd(g, nce)
+      if (tc != "" && tolower(tc) != "no" && ntc > 0) g = gcd(g, ntc)
+      if (pc != "" && tolower(pc) != "no" && npc > 0) g = gcd(g, npc)
+      if (g <= 0 || rx <= 0) { print 1; exit }
+      if (g > 200) g = gcd(g, 200)
+      sig = int((200 + g - 1) / g) * g
+      print gcd(sig, rx) }'
+}
+# ladder_checkpoint LD NS U prints "<min step> <max step> <time at min> <file of
+# state 0> ... <file of state NS-1>" for the newest set that goes together, each
+# state's file hremd.cpt or hremd_prev.cpt; nothing (status 1) when there is none.
 ladder_checkpoint() {
-  local LD=$1 ns=$2 f k sd step t off s0 t0 ok
-  for f in hremd.cpt hremd_prev.cpt; do
-    ok=1; s0=""
-    for ((k = 0; k < ns; k++)); do
-      sd=$LD/$(printf 's%02d' $k)
-      [[ -f $sd/$f ]] || { ok=0; break; }
-      read -r step t off <<< "$(cpt_field $sd/$f)"
-      [[ "$step" =~ ^[0-9]+$ ]] || { ok=0; break; }
-      if [[ -z "$s0" ]]; then s0=$step; t0=$t
-      elif [[ "$step" != "$s0" ]]; then ok=0; break; fi
+  local LD=$1 ns=$2 U=${3:-1} k f sd step t off part
+  [[ "$U" =~ ^[1-9][0-9]*$ ]] || U=1
+  for ((k = 0; k < ns; k++)); do
+    sd=$LD/$(printf 's%02d' $k)
+    for f in hremd.cpt hremd_prev.cpt; do
+      [[ -f $sd/$f ]] || continue
+      read -r step t off part <<< "$(cpt_field $sd/$f)"
+      [[ "$step" =~ ^[0-9]+$ ]] && echo "$k $f $step $t ${part:-0}"
     done
-    if [[ $ok -eq 1 ]]; then echo "$f $s0 $t0"; return 0; fi
-  done
-  return 1
+  done | awk -v ns=$ns -v U=$U '
+    { w = int(($3 + U - 1) / U); key = $5 ":" w
+      if (!(($1, key) in pick)) { pick[$1, key] = $2; st[$1, key] = $3; tm[$1, key] = $4; n[key]++ }
+      win[key] = w }
+    END {
+      best = ""
+      for (key in n) if (n[key] == ns && (best == "" || win[key] > win[best])) best = key
+      if (best == "") exit 1
+      mn = -1; mx = -1
+      for (k = 0; k < ns; k++) {
+        s = st[k, best]
+        if (mn < 0 || s < mn) { mn = s; t = tm[k, best] }
+        if (s > mx) mx = s
+      }
+      printf "%d %d %s", mn, mx, t
+      for (k = 0; k < ns; k++) printf " %s", pick[k, best]
+      printf "\n" }'
 }
 
 # trim_logs LD NS FILE cuts every state's hremd.log at the offset FILE recorded.
@@ -2518,19 +2562,63 @@ ladder_checkpoint() {
 # seeks in the log (handlerestart.cpp, prepareForAppending), so what the dead run
 # wrote after the checkpoint would stay at the end until the new run wrote past it.
 trim_logs() {
-  local LD=$1 ns=$2 f=$3 k sd step t off
+  local LD=$1 ns=$2 f=$3 k sd step t off part
   for ((k = 0; k < ns; k++)); do
     sd=$LD/$(printf 's%02d' $k)
-    read -r step t off <<< "$(cpt_field $sd/$f)"
+    read -r step t off part <<< "$(cpt_field $sd/$f)"
     [[ "$off" =~ ^[0-9]+$ && -f $sd/hremd.log ]] && truncate -s "$off" $sd/hremd.log
   done
   return 0
 }
 
+# LEFTOVER RANKS (2026-12-02). A rank of an earlier run of a ladder can outlive the
+# launcher it ran under. In 2KTF stage I, the hung run, stopped by hand, most likely
+# left its ranks spinning beside its continuation: that run's first half hour went
+# 14 % slower than the rest, and every hremd.log holds four to seven exchanges of the
+# dead run between two of the new one, a log buffer flushed at its writer's own
+# offset, over the new run's lines, long after the stop (dhdl.xvg stayed clean;
+# 2026-12-02). mdrun -multidir works in each
+# state's directory, so ladder_ranks LD lists the mdrun processes whose working
+# directory is one of LD's states, removed or not (this user's; another user's cwd
+# cannot be read), and stop_ladder_ranks LD kills them with KILL, which drops what
+# they still buffer, and waits until they are gone (60 s at most, status 1 after).
+# do_leg runs it before each attempt looks at the checkpoints, and after each attempt.
+ladder_ranks() {
+  local abs p cwd
+  abs=$(pwd -P)/$1
+  for p in /proc/[0-9]*; do
+    cwd=$(readlink "$p/cwd" 2>/dev/null) || continue
+    [[ "$cwd" == "$abs"/s[0-9][0-9] || "$cwd" == "$abs"/s[0-9][0-9]" (deleted)" ]] || continue
+    tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -qw mdrun || continue
+    echo "${p#/proc/}"
+  done
+  return 0
+}
+stop_ladder_ranks() {
+  local LD=$1 pids n=0
+  pids=$(ladder_ranks $LD)
+  [[ -n "$pids" ]] || return 0
+  echo "  $(wc -w <<< "$pids") mdrun process(es) of an earlier run still work in $LD"
+  echo "  (pid $(echo $pids)); stopping them with KILL."
+  kill -KILL $pids 2>/dev/null
+  while [[ -n "$(ladder_ranks $LD)" ]]; do
+    if (( n++ >= 60 )); then
+      echo "  ... still there after 60 s (pid $(echo $(ladder_ranks $LD)))."
+      return 1
+    fi
+    sleep 1 < /dev/null > /dev/null 2>&1 &
+    wait $!
+  done
+  return 0
+}
+
 # HANG WATCHDOG (USER 2026-12-02). A replica-exchange run can hang with every rank
-# spinning and nothing written: 2KTF stage I, 2026-12-02, right after an exchange,
-# no rank in a system call, the GPU idle; it would have held its job for the 72 h of
-# GROSCORE_HREMD_TIMEOUT. While a ladder runs, ladder_watchdog PID LD looks at its
+# spinning and nothing written: 2KTF stage I, 2026-12-02, four times in 18 states on
+# one RTX 5080 under WSL2 (never in the ladders of up to 8): the GPU idle, one rank
+# waiting in cudaStreamSynchronize for its nonbonded forces (gpu_try_finish_task,
+# inside the WSL libcuda) on a stream that never finished, the other ranks in the
+# exchange's MPI_Allreduce waiting for it (gdb). It would have held its job for the
+# 72 h of GROSCORE_HREMD_TIMEOUT. While a ladder runs, ladder_watchdog PID LD looks at its
 # states' output (hremd.log, written at every exchange attempt and energy output,
 # dhdl.xvg, hremd.edr, hremd.xtc; each buffered, so it reaches the file in bursts,
 # all within the same minute at 35 ns/day per state): once none of it has been
@@ -2570,17 +2658,19 @@ ladder_watchdog() {
 # One leg of repeat R. An attempt that did not write every state's hremd.gro is
 # tried again (GROSCORE_LEG_RETRIES attempts in all, default 2): from the newest
 # checkpoint its states share when the ladder is still this leg's (see above, with
-# its logs cut back to that checkpoint), else removed and from step 0. A
-# continuation that ends at the checkpoint it started from (an output file mdrun
-# cannot append to, a crash before the next checkpoint) makes the attempt after it
-# start from step 0, so no attempt repeats one that went nowhere.
+# its logs cut back to that checkpoint), else removed and from step 0. A ladder
+# whose states share a checkpoint is never removed: a continuation that wrote no
+# newer checkpoint goes on from the same one again (until 2026-12-02 the attempt
+# after it started from step 0, and the third hang of 2KTF stage I, 11 min into its
+# continuation, would have thrown 7.75 ns of 18 states away), and after the last
+# attempt the leg fails with its states kept and says how to start it from step 0.
 #
 # Where each state starts. bound: every state from the repeat's NPT, with new
 # velocities (the template generates them). A ramp stage: state k from the frame of
 # its stage's seeding pull nearest its lambda, x and v.
 do_leg() {
   local LEG=$1 R=$2 RD=fe_r$2 LD=fe_r$2/$1 li lams ns k sd mdp tries i ok t f res
-  local equil prod kind share span=() cpi cpt cfile cstep ctime cont_step why
+  local equil prod kind share span=() cpi cpt cfiles cmin cmax ctime cont_step why
   if [[ -f $RD/$LEG.done ]]; then
     echo "Repeat $R leg $LEG: done already (fe_r$R/$LEG.done)."
     return 0
@@ -2609,31 +2699,65 @@ do_leg() {
     if [[ $i -gt $tries ]]; then
       echo "Repeat $R leg $LEG FAILED: no complete ladder after $tries attempt(s) (see the"
       echo "  hremd.log of its states in $LD/)."
+      if ladder_matches $LD $ns $mdp $RD && compgen -G "$LD/s*/hremd*.cpt" > /dev/null; then
+        echo "  Its states and checkpoints are kept, and the next task goes on from them;"
+        echo "  remove $LD/ to run it from step 0 instead."
+      fi
+      release_task_lock; return 1
+    fi
+    if ! stop_ladder_ranks $LD; then
+      echo "Repeat $R leg $LEG FAILED: mdrun processes of an earlier run still work in $LD/."
       release_task_lock; return 1
     fi
     if [[ $i -gt 1 ]]; then why="did not finish (attempt $((i-1)) of $tries)"
     else why="was left unfinished by an earlier task"; fi
     cpi=()
-    if [[ -d $LD ]] && ladder_matches $LD $ns $mdp $RD && cpt=$(ladder_checkpoint $LD $ns); then
-      read -r cfile cstep ctime <<< "$cpt"
-      if [[ "$cstep" == "$cont_step" ]]; then
-        echo "  leg $LEG r$R $why, and made no progress from step $cstep; running it again from step 0."
+    if [[ -d $LD ]] && ladder_matches $LD $ns $mdp $RD; then
+      if cpt=$(ladder_checkpoint $LD $ns "$(ladder_unit $LD)"); then
+        read -r cmin cmax ctime cfiles <<< "$cpt"
+        cfiles=($cfiles)
+        cpi=(-cpi hremd.cpt)
+        if [[ "$cmax" == "$cont_step" ]]; then
+          echo "  leg $LEG r$R $why, and wrote no checkpoint after step $cmax (it hung or stopped"
+          echo "  before its next one); going on from that checkpoint again."
+        fi
+      elif compgen -G "$LD/s*/hremd*.cpt" > /dev/null; then
+        # Never removed: checkpoints that do not go together are a case for a person.
+        echo "Repeat $R leg $LEG FAILED: it $why, and its states hold checkpoints, but no set"
+        echo "  of them mdrun could go on from together (see ladder_checkpoint). Its states are"
+        echo "  kept; remove $LD/ to run it from step 0."
+        release_task_lock; return 1
       else
-        cpi=(-cpi $cfile)
+        echo "  leg $LEG r$R $why, before its first checkpoint; running it again from step 0."
       fi
     elif [[ -d $LD ]]; then
-      echo "  leg $LEG r$R $why, with no checkpoint all $ns states share (or built for another"
-      echo "  preparation or template); running it again from step 0."
+      echo "  leg $LEG r$R $why, and was built for another preparation or template; running it"
+      echo "  again from step 0."
     fi
     if [[ ${#cpi[@]} -gt 0 ]]; then
-      echo "  leg $LEG r$R $why; continuing it from $cfile (step $cstep, $ctime ps), which all $ns states share."
-      cont_step=$cstep
-      trim_logs $LD $ns $cfile
-      # Going on from hremd_prev.cpt, the states' hremd.cpt are the dead run's later,
-      # split set, which mdrun would rename to hremd_prev.cpt at its first checkpoint
-      # and a later continuation could then pick (mdrun would refuse it on the
-      # checksums of the output files, and the attempt would be lost).
-      [[ "$cfile" == hremd_prev.cpt ]] && rm -f $LD/s*/hremd.cpt
+      local nprev=0 at=$cmin
+      for f in "${cfiles[@]}"; do [[ "$f" == hremd_prev.cpt ]] && nprev=$((nprev+1)); done
+      [[ "$cmax" != "$cmin" ]] && at="$cmin-$cmax"
+      echo "  leg $LEG r$R $why; continuing it from the checkpoints of step $at ($ctime ps):"
+      echo "  hremd.cpt of $((ns - nprev)) state(s), hremd_prev.cpt of $nprev."
+      if [[ "$cmax" != "$cmin" ]]; then
+        echo "  (A split set: replicas that swapped at an exchange checkpoint one step after it,"
+        echo "  the others at the next neighbour search, with no exchange or inter-simulation"
+        echo "  signal between.)"
+      fi
+      cont_step=$cmax
+      # A state going on from hremd_prev.cpt: its hremd.cpt belongs to a later set that
+      # does not go together, which mdrun would rename to hremd_prev.cpt at its first
+      # checkpoint and a later continuation could pick; it is removed, and
+      # hremd_prev.cpt takes its name, so every state goes on from -cpi hremd.cpt (a
+      # checkpoint names the output files it belongs to, not itself).
+      for ((k = 0; k < ns; k++)); do
+        sd=$LD/$(printf 's%02d' $k)
+        if [[ "${cfiles[$k]}" == hremd_prev.cpt ]]; then
+          rm -f $sd/hremd.cpt && mv $sd/hremd_prev.cpt $sd/hremd.cpt
+        fi
+      done
+      trim_logs $LD $ns hremd.cpt
       ok=1
     else
       cont_step=""
@@ -2683,6 +2807,7 @@ do_leg() {
           -dhdl dhdl.xvg -replex $REPLEX_STEPS -ntomp $ntomp $HREMD_GPUOPT "${MDRUN_EXTRA[@]}" \
           "${cpi[@]}" >> $LD/mdrun.out 2>&1
       WATCH_LADDER=""
+      stop_ladder_ranks $LD
       tail -n 5 $LD/mdrun.out | sed 's/^/    /'
       if [[ -f $LD/watchdog.stopped ]]; then
         echo "  WATCHDOG: leg $LEG r$R $(cat $LD/watchdog.stopped)."

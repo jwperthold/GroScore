@@ -494,11 +494,19 @@ threads per rank instead, and `GROSCORE_HREMD_TIMEOUT` sets the time a ladder ma
 run (default 72h). GROMACS runs the update on the CPU under replica exchange.
 
 A ladder that did not finish (a crash, a TERM at the walltime, a hang) goes on from
-its checkpoint at the next attempt: from `hremd.cpt` when all its states hold it at
-one step, else from `hremd_prev.cpt`, with each state's `hremd.log` cut back to that
-checkpoint. Without such a checkpoint, when the ladder was built from another mdp,
-preparation or topology, or when the continuation before it made no progress, it is
-run again from step 0. A hang watchdog stops a ladder whose states have written no
+its checkpoints at the next attempt: the newest set of `hremd.cpt` / `hremd_prev.cpt`
+files, one per state, that mdrun can go on from together, with each state's
+`hremd.log` cut back to its checkpoint. The states need not sit at one step: a
+checkpoint that falls on an exchange is written one step after it by the replicas
+that swapped and at the next neighbour search by the others, and such a set goes
+together as long as no exchange or inter-simulation signal lies between its steps.
+A ladder is run again from step 0 only when it holds no checkpoint yet or was built
+from another mdp, preparation or topology. One that holds checkpoints is never
+removed: a continuation that wrote no newer checkpoint goes on from the same set
+again, and when no set goes together or the attempts are used up, the leg fails with
+its states kept (remove `fe_r<R>/<leg>/` to start it from step 0). Any mdrun of an earlier run still working in one of the
+ladder's state directories is killed first, so it can neither slow the new run down
+nor write into its files. A hang watchdog stops a ladder whose states have written no
 output for `GROSCORE_HREMD_STALL` minutes (default 20; 0 turns it off; raise it for a
 run slower than about 2 ns/day per state), so the next attempt starts at once instead
 of after `GROSCORE_HREMD_TIMEOUT`.
