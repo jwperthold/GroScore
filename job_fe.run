@@ -376,8 +376,14 @@ take_lock() {
 # (scancel, the walltime, the local runner's shutdown) took effect only once the
 # running leg had ended (review S3). mdrun stops on TERM at its next
 # neighbour-search step; the next start runs that leg again from step 0
-# (run_leg_mdrun).
+# (run_leg_mdrun), or, for a replica-exchange ladder, goes on from its last
+# checkpoint (do_leg; mdrun writes one every 15 min, and mpiexec kills the ranks on
+# TERM before they reach the step at which they would write another).
+#
+# With WATCH_LADDER set to a ladder directory, a watchdog (ladder_watchdog) runs
+# beside the command and stops it when it hangs; see HANG WATCHDOG in the leg section.
 LEG_PID=""
+WATCH_PID=""
 run_bg() {
   local d rc
   "$@" &
@@ -385,15 +391,27 @@ run_bg() {
   for d in "${JOB_LOCK:-}" "${TASK_LOCK:-}"; do
     [[ -n "$d" && -d "$d" ]] && echo "$LEG_PID $(proc_start $LEG_PID)" > "$d/leg"
   done
+  if [[ -n "${WATCH_LADDER:-}" ]]; then
+    ladder_watchdog "$LEG_PID" "$WATCH_LADDER" &
+    WATCH_PID=$!
+  fi
   wait "$LEG_PID"
   rc=$?
+  stop_watchdog
   for d in "${JOB_LOCK:-}" "${TASK_LOCK:-}"; do
     [[ -n "$d" ]] && rm -f "$d/leg"
   done
   LEG_PID=""
   return $rc
 }
+stop_watchdog() {
+  [[ -n "$WATCH_PID" ]] || return 0
+  kill -TERM "$WATCH_PID" 2>/dev/null
+  wait "$WATCH_PID" 2>/dev/null
+  WATCH_PID=""
+}
 stop_leg() {
+  stop_watchdog
   [[ -n "$LEG_PID" ]] || return 0
   kill -TERM "$LEG_PID" 2>/dev/null
   wait "$LEG_PID" 2>/dev/null
@@ -2439,17 +2457,130 @@ ladder_done() {
   return 0
 }
 
-# One leg of repeat R. AN UNFINISHED LADDER IS NEVER CONTINUED, as no leg anywhere
-# in this file is: an attempt that did not write every state's hremd.gro is removed
-# and run again from step 0 (GROSCORE_LEG_RETRIES attempts, default 2), so nothing
-# appends to output a dead run left behind.
+# AN UNFINISHED LADDER GOES ON FROM ITS CHECKPOINT (USER 2026-12-02; until then every
+# attempt started from step 0, so a ladder that hung after 5 of 12 ns lost them).
+# It goes on only when it is this leg's ladder as this task would build it
+# (ladder_matches) and its states share a checkpoint (ladder_checkpoint); otherwise it
+# is removed and run from step 0 as before. Every other run of this file (probe,
+# preparation) still never continues.
+#
+# ladder_matches LD NS MDP RD: every state's directory holds its tpr and the very mdp
+# this task would write (same template, same init-lambda-state, so the same lambdas
+# and restraint blocks), that tpr is newer than the preparation's marker and the
+# topology (no preparation or setup ran since it was built), and no state lies
+# beyond NS.
+ladder_matches() {
+  local LD=$1 ns=$2 mdp=$3 RD=$4 k sd
+  [[ -e $LD/$(printf 's%02d' $ns) ]] && return 1
+  for ((k = 0; k < ns; k++)); do
+    sd=$LD/$(printf 's%02d' $k)
+    [[ -f $sd/hremd.tpr && -f $sd/hremd.mdp ]] || return 1
+    sed -e "s/^init-lambda-state .*/init-lambda-state        = $k/" ./$mdp | cmp -s - $sd/hremd.mdp || return 1
+    [[ $sd/hremd.tpr -nt $RD/prep.done && $sd/hremd.tpr -nt topol.top ]] || return 1
+  done
+  return 0
+}
+
+# ladder_checkpoint LD NS prints "<file> <step> <time_ps>" of the newest checkpoint
+# every state holds at one and the same step: hremd.cpt, else hremd_prev.cpt; nothing
+# (status 1) when neither is shared. mdrun checkpoints all replicas at one step,
+# except when that step follows an exchange: the replicas that swapped search for
+# neighbours, and so checkpoint, one step after it, the others at the next regular
+# search (2KTF stage I: 6 states at step 1240001, 12 at 1240050). The set before such
+# a split is whole. GROMACS itself would accept the split set; this asks for more.
+cpt_field() {    # cpt_field FILE: "<step> <time> <log offset>" from gmx dump -cp
+  gmx dump -cp "$1" 2>/dev/null | awk '
+    /^step = /{s = $3} /^t = /{t = $3}
+    /^output filename = /{n = $4}
+    n == "hremd.log" && /^file_offset_high = /{h = $3}
+    n == "hremd.log" && /^file_offset_low = /{l = $3; if (l < 0) l += 4294967296; o = h * 4294967296 + l; n = ""}
+    END {if (s != "") printf "%s %s %.0f\n", s, t, o}'
+}
+ladder_checkpoint() {
+  local LD=$1 ns=$2 f k sd step t off s0 t0 ok
+  for f in hremd.cpt hremd_prev.cpt; do
+    ok=1; s0=""
+    for ((k = 0; k < ns; k++)); do
+      sd=$LD/$(printf 's%02d' $k)
+      [[ -f $sd/$f ]] || { ok=0; break; }
+      read -r step t off <<< "$(cpt_field $sd/$f)"
+      [[ "$step" =~ ^[0-9]+$ ]] || { ok=0; break; }
+      if [[ -z "$s0" ]]; then s0=$step; t0=$t
+      elif [[ "$step" != "$s0" ]]; then ok=0; break; fi
+    done
+    if [[ $ok -eq 1 ]]; then echo "$f $s0 $t0"; return 0; fi
+  done
+  return 1
+}
+
+# trim_logs LD NS FILE cuts every state's hremd.log at the offset FILE recorded.
+# mdrun truncates the other output files to the checkpoint when it appends, but only
+# seeks in the log (handlerestart.cpp, prepareForAppending), so what the dead run
+# wrote after the checkpoint would stay at the end until the new run wrote past it.
+trim_logs() {
+  local LD=$1 ns=$2 f=$3 k sd step t off
+  for ((k = 0; k < ns; k++)); do
+    sd=$LD/$(printf 's%02d' $k)
+    read -r step t off <<< "$(cpt_field $sd/$f)"
+    [[ "$off" =~ ^[0-9]+$ && -f $sd/hremd.log ]] && truncate -s "$off" $sd/hremd.log
+  done
+  return 0
+}
+
+# HANG WATCHDOG (USER 2026-12-02). A replica-exchange run can hang with every rank
+# spinning and nothing written: 2KTF stage I, 2026-12-02, right after an exchange,
+# no rank in a system call, the GPU idle; it would have held its job for the 72 h of
+# GROSCORE_HREMD_TIMEOUT. While a ladder runs, ladder_watchdog PID LD looks at its
+# states' output (hremd.log, written at every exchange attempt and energy output,
+# dhdl.xvg, hremd.edr, hremd.xtc; each buffered, so it reaches the file in bursts,
+# all within the same minute at 35 ns/day per state): once none of it has been
+# written for GROSCORE_HREMD_STALL minutes (default 20, fractions allowed, 0 = off;
+# raise it for a run slower than about 2 ns/day per state) it sends PID (the timeout
+# wrapping the
+# launcher) TERM, as the timeout would, and leaves LD/watchdog.stopped with the
+# reason; the attempt then ends as one that did not finish and the next goes on from
+# the checkpoint. It runs in the background of run_bg, which stops it when the run
+# ends; its sleeps hold none of the job's output open.
+ladder_watchdog() {
+  local pid=$1 LD=$2 lim poll t0 last now nap=""
+  trap '[[ -n "$nap" ]] && kill "$nap" 2>/dev/null; exit 0' TERM
+  lim=${GROSCORE_HREMD_STALL:-20}
+  [[ "$lim" =~ ^[0-9]+([.][0-9]+)?$ ]] || lim=20
+  lim=$(awk -v m="$lim" 'BEGIN{printf "%d", m * 60}')
+  (( lim > 0 )) || return 0
+  poll=$(( lim < 300 ? 1 : 30 ))
+  t0=$(date +%s)
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "$poll" < /dev/null > /dev/null 2>&1 &
+    nap=$!
+    wait "$nap"
+    nap=""
+    last=$(stat -c %Y $LD/s*/hremd.log $LD/s*/dhdl.xvg $LD/s*/hremd.edr $LD/s*/hremd.xtc \
+               2>/dev/null | sort -n | tail -n 1)
+    [[ "$last" =~ ^[0-9]+$ ]] && (( last > t0 )) || last=$t0
+    now=$(date +%s)
+    if (( now - last >= lim )); then
+      echo "no state wrote any output for $((now - last)) s (GROSCORE_HREMD_STALL ${GROSCORE_HREMD_STALL:-20} min); stopped as hung at $(date '+%F %T')" > $LD/watchdog.stopped
+      kill -TERM "$pid" 2>/dev/null
+      return 0
+    fi
+  done
+}
+
+# One leg of repeat R. An attempt that did not write every state's hremd.gro is
+# tried again (GROSCORE_LEG_RETRIES attempts in all, default 2): from the newest
+# checkpoint its states share when the ladder is still this leg's (see above, with
+# its logs cut back to that checkpoint), else removed and from step 0. A
+# continuation that ends at the checkpoint it started from (an output file mdrun
+# cannot append to, a crash before the next checkpoint) makes the attempt after it
+# start from step 0, so no attempt repeats one that went nowhere.
 #
 # Where each state starts. bound: every state from the repeat's NPT, with new
 # velocities (the template generates them). A ramp stage: state k from the frame of
 # its stage's seeding pull nearest its lambda, x and v.
 do_leg() {
   local LEG=$1 R=$2 RD=fe_r$2 LD=fe_r$2/$1 li lams ns k sd mdp tries i ok t f res
-  local equil prod kind share span=()
+  local equil prod kind share span=() cpi cpt cfile cstep ctime cont_step why
   if [[ -f $RD/$LEG.done ]]; then
     echo "Repeat $R leg $LEG: done already (fe_r$R/$LEG.done)."
     return 0
@@ -2473,37 +2604,64 @@ do_leg() {
   [[ "$kind" == stage ]] && share=$(seed_share $li)
   tries=${GROSCORE_LEG_RETRIES:-2}
   i=1
+  cont_step=""
   while ! ladder_done $LD $ns; do
     if [[ $i -gt $tries ]]; then
       echo "Repeat $R leg $LEG FAILED: no complete ladder after $tries attempt(s) (see the"
       echo "  hremd.log of its states in $LD/)."
       release_task_lock; return 1
     fi
-    [[ $i -gt 1 ]] && echo "  leg $LEG r$R did not finish (attempt $((i-1)) of $tries); running it again from step 0."
-    rm -rf $LD
-    ok=1
-    for ((k = 0; k < ns; k++)); do
-      sd=$LD/$(printf 's%02d' $k)
-      mkdir -p $sd
-      sed -e "s/^init-lambda-state .*/init-lambda-state        = $k/" ./$mdp > $sd/hremd.mdp
-      if [[ "$kind" == stage ]]; then
-        f=$(awk -v l="${lams[$k]}" -v n="$FE_SEED_FRAMES" 'BEGIN{printf "%d", l * n + 0.5}')
-        t=$(awk -v f=$f -v s=$share -v d=$DT 'BEGIN{printf "%.4f", f * s * d}')
-        grompp_logged $sd/grompp.log -f $sd/hremd.mdp -c $RD/seed_$LEG.gro -t $RD/seed_$LEG.trr \
-            -time $t -r emin_solv.gro -p topol.top -n index.ndx -o $sd/hremd.tpr \
-            -po $sd/mdout.mdp -maxwarn 10
+    if [[ $i -gt 1 ]]; then why="did not finish (attempt $((i-1)) of $tries)"
+    else why="was left unfinished by an earlier task"; fi
+    cpi=()
+    if [[ -d $LD ]] && ladder_matches $LD $ns $mdp $RD && cpt=$(ladder_checkpoint $LD $ns); then
+      read -r cfile cstep ctime <<< "$cpt"
+      if [[ "$cstep" == "$cont_step" ]]; then
+        echo "  leg $LEG r$R $why, and made no progress from step $cstep; running it again from step 0."
       else
-        grompp_logged $sd/grompp.log -f $sd/hremd.mdp -c $RD/npt.gro -t $RD/npt.cpt \
-            -r emin_solv.gro -p topol.top -n index.ndx -o $sd/hremd.tpr -po $sd/mdout.mdp \
-            -maxwarn 10
+        cpi=(-cpi $cfile)
       fi
-      case $? in
-        0) ;;
-        2) rm -rf $LD; release_task_lock; return 1 ;;
-        *) echo "  grompp of state $k failed ($sd/grompp.log)."; ok=0; break ;;
-      esac
-      [[ -f $sd/hremd.tpr ]] || { echo "  grompp of state $k wrote no tpr."; ok=0; break; }
-    done
+    elif [[ -d $LD ]]; then
+      echo "  leg $LEG r$R $why, with no checkpoint all $ns states share (or built for another"
+      echo "  preparation or template); running it again from step 0."
+    fi
+    if [[ ${#cpi[@]} -gt 0 ]]; then
+      echo "  leg $LEG r$R $why; continuing it from $cfile (step $cstep, $ctime ps), which all $ns states share."
+      cont_step=$cstep
+      trim_logs $LD $ns $cfile
+      # Going on from hremd_prev.cpt, the states' hremd.cpt are the dead run's later,
+      # split set, which mdrun would rename to hremd_prev.cpt at its first checkpoint
+      # and a later continuation could then pick (mdrun would refuse it on the
+      # checksums of the output files, and the attempt would be lost).
+      [[ "$cfile" == hremd_prev.cpt ]] && rm -f $LD/s*/hremd.cpt
+      ok=1
+    else
+      cont_step=""
+      rm -rf $LD
+      ok=1
+      for ((k = 0; k < ns; k++)); do
+        sd=$LD/$(printf 's%02d' $k)
+        mkdir -p $sd
+        sed -e "s/^init-lambda-state .*/init-lambda-state        = $k/" ./$mdp > $sd/hremd.mdp
+        if [[ "$kind" == stage ]]; then
+          f=$(awk -v l="${lams[$k]}" -v n="$FE_SEED_FRAMES" 'BEGIN{printf "%d", l * n + 0.5}')
+          t=$(awk -v f=$f -v s=$share -v d=$DT 'BEGIN{printf "%.4f", f * s * d}')
+          grompp_logged $sd/grompp.log -f $sd/hremd.mdp -c $RD/seed_$LEG.gro -t $RD/seed_$LEG.trr \
+              -time $t -r emin_solv.gro -p topol.top -n index.ndx -o $sd/hremd.tpr \
+              -po $sd/mdout.mdp -maxwarn 10
+        else
+          grompp_logged $sd/grompp.log -f $sd/hremd.mdp -c $RD/npt.gro -t $RD/npt.cpt \
+              -r emin_solv.gro -p topol.top -n index.ndx -o $sd/hremd.tpr -po $sd/mdout.mdp \
+              -maxwarn 10
+        fi
+        case $? in
+          0) ;;
+          2) rm -rf $LD; release_task_lock; return 1 ;;
+          *) echo "  grompp of state $k failed ($sd/grompp.log)."; ok=0; break ;;
+        esac
+        [[ -f $sd/hremd.tpr ]] || { echo "  grompp of state $k wrote no tpr."; ok=0; break; }
+      done
+    fi
     if [[ $ok -eq 1 ]]; then
       local dirs=() ntomp cpus launch=($MPIRUN) srun_c=()
       for ((k = 0; k < ns; k++)); do dirs+=($LD/$(printf 's%02d' $k)); done
@@ -2515,15 +2673,25 @@ do_leg() {
         cpus=$(job_cpus | awk '{for (i = 1; i <= NF; i++) s += $i} END {print s + 0}')
         echo "  OpenMP: one rank per state, $(ntomp_note $ns $ntomp $cpus)."
       fi
-      echo "  $MPIRUN -n $ns $GMX_MPI mdrun -multidir <$ns states> -replex $REPLEX_STEPS -ntomp $ntomp $HREMD_GPUOPT ${MDRUN_EXTRA[*]}"
+      echo "  $MPIRUN -n $ns $GMX_MPI mdrun -multidir <$ns states> -replex $REPLEX_STEPS -ntomp $ntomp $HREMD_GPUOPT ${MDRUN_EXTRA[*]} ${cpi[*]}"
+      # mdrun.out keeps every attempt's output (a continuation appends to the logs).
+      echo "===== attempt $i, $(date '+%F %T')${cpi[*]:+, ${cpi[*]}} =====" >> $LD/mdrun.out
+      rm -f $LD/watchdog.stopped
+      WATCH_LADDER=$LD
       run_bg timeout -k 300 -s TERM "${GROSCORE_HREMD_TIMEOUT:-72h}" \
           "${srun_c[@]}" $MPIRUN -n $ns $GMX_MPI mdrun -multidir "${dirs[@]}" -s hremd.tpr -deffnm hremd \
           -dhdl dhdl.xvg -replex $REPLEX_STEPS -ntomp $ntomp $HREMD_GPUOPT "${MDRUN_EXTRA[@]}" \
-          > $LD/mdrun.out 2>&1
+          "${cpi[@]}" >> $LD/mdrun.out 2>&1
+      WATCH_LADDER=""
       tail -n 5 $LD/mdrun.out | sed 's/^/    /'
+      if [[ -f $LD/watchdog.stopped ]]; then
+        echo "  WATCHDOG: leg $LEG r$R $(cat $LD/watchdog.stopped)."
+      fi
       # The 0.49-box check of the pull code (make_boresch.py PART 4c, far end): name
-      # it, since a retry from step 0 is no remedy for a box that is too small.
-      if grep -qh "is larger than 0.49 times the box size" $LD/mdrun.out $LD/s*/hremd.log 2>/dev/null; then
+      # it, since neither a continuation nor a retry from step 0 is a remedy for a box
+      # that is too small.
+      if sed -n "/^===== attempt $i, /,\$p" $LD/mdrun.out | cat - $LD/s*/hremd.log 2>/dev/null \
+          | grep -q "is larger than 0.49 times the box size"; then
         echo "  leg $LEG r$R stopped on the GROMACS pull check: a pull pair grew beyond 0.49 x the"
         echo "  box (see make_boresch's 'largest spring reference' line and boxpad_used.gs)."
       fi

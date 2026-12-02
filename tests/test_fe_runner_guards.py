@@ -51,15 +51,25 @@ control flow, in seconds.
       box padding it measures again on the finished replicas, after a replica that
       died twice it runs that replica again from step 0, never from the checkpoint
       the dead run left; neither redoes the setup or a finished replica.
- [11] A LADDER IS NEVER CONTINUED, AND AN ESTIMATE IS NEVER SKIPPED. A ladder that
-      ran to the end but whose task died before its .done is estimated without a
-      gmx call; one that did not finish is removed and run again from step 0
-      (GROSCORE_LEG_RETRIES attempts) and then fails without a .done; one whose
-      estimate fails gets no .done and keeps its states.
+ [11] AN ESTIMATE IS NEVER SKIPPED, AND A LADDER WITHOUT A CHECKPOINT ITS STATES
+      SHARE STARTS AGAIN. A ladder that ran to the end but whose task died before
+      its .done is estimated without a gmx call; one that did not finish and left
+      no checkpoint is removed and run again from step 0 (GROSCORE_LEG_RETRIES
+      attempts) and then fails without a .done; one whose estimate fails gets no
+      .done and keeps its states.
  [12] A GROMACS WITHOUT pull-coordN-initB (merge request 6572) is refused: a grompp
       that reads it as an unknown key stops the seeding (at seed_eq, which carries
       stage A's block) and a stage ladder, with a message naming the change, before
       anything runs on it; the bound leg, which moves no reference, runs.
+
+ [15] AN UNFINISHED LADDER GOES ON FROM THE CHECKPOINT ITS STATES SHARE (USER
+      2026-12-02), and a hung one is stopped. hremd.cpt when every state's names
+      the same step, else hremd_prev.cpt (the newer set removed first), with every
+      hremd.log cut back to the offset the checkpoint recorded and no grompp; from
+      step 0 when neither set is shared, when the ladder's mdp is not the one the
+      task would write, or when the continuation before made no progress. The
+      watchdog stops a run whose states write no output for
+      GROSCORE_HREMD_STALL minutes and leaves no mdrun behind.
 
 Standalone, no pytest: python3 tests/test_fe_runner_guards.py
 """
@@ -96,10 +106,11 @@ def check(name, ok, detail=""):
 FAKE_GMX = r"""#!/bin/bash
 echo "$*" >> "$GMXLOG"
 sub=$1; shift
-out=""; deffnm=""; dhdl=""; pf=""; chk=""
+out=""; deffnm=""; dhdl=""; pf=""; chk=""; cpt=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out=$2; shift ;;
+    -cp) cpt=$2; shift ;;
     -deffnm) deffnm=$2; shift ;;
     -dhdl) dhdl=$2; shift ;;
     -pf) pf=$2; shift ;;
@@ -134,30 +145,42 @@ case "$sub" in
     n=${FAKE_FRAMES:-@NFRAMES@}
     echo "Item        #frames Timestep (ps)"; echo "Coords          ${n:-0}    2000" ;;
   pdb2gmx) [[ -n "$out" ]] && echo "fake gro" > "$out"; echo "fake top" > topol.top ;;
+  # A fake checkpoint is already the text gmx dump -cp prints.
+  dump) [[ -n "$cpt" && -f "$cpt" ]] && cat "$cpt" ;;
   *) [[ -n "$out" ]] && echo "fake $sub" > "$out" ;;
 esac
 exit 0
 """.replace("@NFRAMES@", str(NFRAMES))
 
 # gmx_mpi mdrun -multidir <dirs> -s hremd.tpr -deffnm hremd -dhdl dhdl.xvg -replex N ...
-# writes, in every state directory, what a finished ladder leaves. HREMD_FAIL: only
-# the first state finishes and the run exits 1.
+# writes, in every state directory, what a finished ladder leaves; with -cpi it
+# appends a line to each log, as a continuation appends. HREMD_FAIL: only the first
+# state finishes and the run exits 1. FAKE_HREMD_HANG=<s>: every state writes its log
+# once, then the run hangs that long, writing nothing (a TERM ends it).
 FAKE_GMX_MPI = r"""#!/bin/bash
 echo "gmx_mpi $*" >> "$GMXLOG"
 shift
-dirs=(); multi=0; deffnm=hremd; dhdl=dhdl.xvg
+dirs=(); multi=0; deffnm=hremd; dhdl=dhdl.xvg; cpi=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -multidir) multi=1; shift; continue ;;
     -deffnm) deffnm=$2; multi=0; shift 2; continue ;;
     -dhdl) dhdl=$2; multi=0; shift 2; continue ;;
+    -cpi) cpi=$2; multi=0; shift 2; continue ;;
     -*) multi=0 ;;
   esac
   [[ $multi == 1 ]] && dirs+=("$1")
   shift
 done
+if [[ -n "$FAKE_HREMD_HANG" ]]; then
+  for d in "${dirs[@]}"; do echo "fake log" >> "$d/$deffnm.log"; done
+  echo "$$" > "${dirs[0]}/fakepid"
+  trap 'kill $nap 2>/dev/null; exit 143' TERM
+  sleep "$FAKE_HREMD_HANG" & nap=$!; wait $nap; exit 1
+fi
 for d in "${dirs[@]}"; do
-  echo "fake log" > "$d/$deffnm.log"; echo "0 0" > "$d/$dhdl"; echo "fake gro" > "$d/$deffnm.gro"
+  if [[ -n "$cpi" ]]; then echo "continued from $cpi" >> "$d/$deffnm.log"; else echo "fake log" > "$d/$deffnm.log"; fi
+  echo "0 0" > "$d/$dhdl"; echo "fake gro" > "$d/$deffnm.gro"
   [[ -n "$HREMD_FAIL" ]] && exit 1
 done
 exit 0
@@ -878,7 +901,7 @@ with tempfile.TemporaryDirectory() as tmp:
         f.write(gmx_orig)
 
     # -----------------------------------------------------------------------
-    print("\n[11] a ladder is never continued, and an estimate is never skipped")
+    print("\n[11] an estimate is never skipped; a ladder without a shared checkpoint starts again")
     s11 = crafted(sb, "S11", proto=WANT_ID, prepared=True)
     ladder(s11, 1, "bound")
     r = sb.job(s11, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="2")
@@ -901,7 +924,7 @@ with tempfile.TemporaryDirectory() as tmp:
     r = sb.job(s11b, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2", HREMD_FAIL="1")
     g = sb.gmx()
     ns = len(LAM["unbindC"])
-    check("an unfinished ladder is removed and run again from step 0, twice, then fails",
+    check("an unfinished ladder without checkpoints: removed, run again from step 0, twice, fails",
           r.returncode == 1 and len([l for l in g if l.startswith("mpirun")]) == 2
           and len(grompps(sb, "-o fe_r1/unbindC/")) == 2 * ns
           and "running it again from step 0" in r.stdout
@@ -1067,6 +1090,117 @@ with tempfile.TemporaryDirectory() as tmp:
     check("  every replica's mdrun has stopped", not alive, alive)
     check("  and job_run.lock is released", not os.path.exists(os.path.join(s14b, "job_run.lock")),
           os.listdir(s14b)[:20])
+
+    # -----------------------------------------------------------------------
+    print("\n[15] an unfinished ladder goes on from the checkpoint its states share")
+    KEPT = "log up to the checkpoint\n"
+    STALE = "written after it by the run that died\n"
+
+    def cpt_text(step):
+        # What gmx dump -cp prints of a checkpoint (the fake gmx dump prints the file).
+        return ("checkpoint file version = 23\nsimulation part # = 1\nstep = %d\nt = %.6f\n"
+                "number of output files = 2\noutput filename = hremd.log\n"
+                "file_offset_high = 0\nfile_offset_low = %d\nfile_checksum_size = %d\n"
+                "file_checksum = 0\noutput filename = dhdl.xvg\nfile_offset_high = 0\n"
+                "file_offset_low = 4\n" % (step, step * 0.004, len(KEPT), len(KEPT)))
+
+    def dead(sid, leg="unbindC", **cpts):
+        """A prepared structure whose leg ran once (the runner's own state directories,
+        mdp and tpr) and died; then each state's log and the checkpoint files given as
+        name=[step per state] (None: no file), as a dead mdrun leaves them."""
+        s = crafted(sb, sid, proto=WANT_ID, prepared=True)
+        r = sb.job(s, ("--leg", leg, "1"), GROSCORE_NUMCYCLES="2", GROSCORE_LEG_RETRIES="1",
+                   HREMD_FAIL="1")
+        assert r.returncode == 1, r.stdout[-300:]
+        past = time.time() - 600
+        for f in ("fe_r1/prep.done", "topol.top"):
+            os.utime(os.path.join(s, f), (past, past))
+        for k in range(len(LAM[leg])):
+            d = os.path.join(s, "fe_r1", leg, "s%02d" % k)
+            touch(d, "hremd.log", text=KEPT + STALE)
+            for name, steps in cpts.items():
+                if steps[k] is not None:
+                    touch(d, {"hremd_cpt": "hremd.cpt", "hremd_prev": "hremd_prev.cpt"}[name],
+                          text=cpt_text(steps[k]))
+        return s
+
+    def mpiruns():
+        return [l for l in sb.gmx() if l.startswith("mpirun")]
+
+    ns15 = len(LAM["unbindC"])
+    s15 = dead("S15", hremd_cpt=[2000] * ns15, hremd_prev=[1000] * ns15)
+    r = sb.job(s15, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2")
+    m = mpiruns()
+    logs = [open(os.path.join(s15, "fe_r1", "unbindC", "s%02d" % k, "hremd.log")).read()
+            for k in range(ns15)]
+    check("every state at one step in hremd.cpt: continued from it, no grompp, .done",
+          r.returncode == 0 and len(m) == 1 and m[0].endswith("-cpi hremd.cpt")
+          and not grompps(sb, "fe_r1/unbindC/")
+          and "continuing it from hremd.cpt (step 2000, 8.000000 ps), which all %d states share" % ns15
+          in r.stdout and "left unfinished by an earlier task" in r.stdout
+          and os.path.isfile(os.path.join(s15, "fe_r1", "unbindC.done")),
+          (r.returncode, m, r.stdout[-400:]))
+    check("  every hremd.log cut back to the checkpoint's offset before mdrun appended",
+          logs == [KEPT + "continued from hremd.cpt\n"] * ns15, logs[:1])
+
+    s15b = dead("S15b", hremd_cpt=[2000] + [2001] * (ns15 - 1), hremd_prev=[1000] * ns15)
+    r = sb.job(s15b, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2")
+    m = mpiruns()
+    sd = [os.path.join(s15b, "fe_r1", "unbindC", "s%02d" % k) for k in range(ns15)]
+    check("hremd.cpt split over two steps: continued from hremd_prev.cpt, no grompp",
+          r.returncode == 0 and len(m) == 1 and m[0].endswith("-cpi hremd_prev.cpt")
+          and not grompps(sb, "fe_r1/unbindC/") and "(step 1000, 4.000000 ps)" in r.stdout,
+          (r.returncode, m, r.stdout[-400:]))
+    check("  the split hremd.cpt removed, hremd_prev.cpt kept",
+          not any(os.path.exists(os.path.join(d, "hremd.cpt")) for d in sd)
+          and all(os.path.isfile(os.path.join(d, "hremd_prev.cpt")) for d in sd), ls(sd[0], 12))
+
+    s15c = dead("S15c", hremd_cpt=[2000] + [2001] * (ns15 - 1), hremd_prev=[None] + [1000] * (ns15 - 1))
+    r = sb.job(s15c, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2")
+    m = mpiruns()
+    check("neither set shared: removed and run from step 0 (grompp of every state, no -cpi)",
+          r.returncode == 0 and len(m) == 1 and "-cpi" not in m[0]
+          and len(grompps(sb, "-o fe_r1/unbindC/")) == ns15
+          and "with no checkpoint all %d states share" % ns15 in r.stdout,
+          (r.returncode, m, r.stdout[-400:]))
+
+    s15d = dead("S15d", hremd_cpt=[2000] * ns15)
+    with open(os.path.join(s15d, "fe_r1", "unbindC", "s01", "hremd.mdp"), "a") as f:
+        f.write("; built from another template\n")
+    r = sb.job(s15d, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2")
+    m = mpiruns()
+    check("a state whose mdp is not the one this task would write: from step 0",
+          r.returncode == 0 and len(m) == 1 and "-cpi" not in m[0]
+          and len(grompps(sb, "-o fe_r1/unbindC/")) == ns15, (r.returncode, m, r.stdout[-300:]))
+
+    s15e = dead("S15e", hremd_cpt=[2000] * ns15)
+    r = sb.job(s15e, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2", HREMD_FAIL="1")
+    m = mpiruns()
+    check("a continuation that made no progress: the next attempt starts from step 0",
+          r.returncode == 1 and len(m) == 2 and m[0].endswith("-cpi hremd.cpt")
+          and "-cpi" not in m[1] and len(grompps(sb, "-o fe_r1/unbindC/")) == ns15
+          and "made no progress from step 2000; running it again from step 0" in r.stdout
+          and "no complete ladder after 2 attempt(s)" in r.stdout,
+          (r.returncode, m, r.stdout[-500:]))
+
+    s15f = crafted(sb, "S15f", proto=WANT_ID, prepared=True)
+    t0 = time.time()
+    r = sb.job(s15f, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2", GROSCORE_LEG_RETRIES="1",
+               GROSCORE_HREMD_STALL="0.05", FAKE_HREMD_HANG="120")
+    took = time.time() - t0
+    pidf = os.path.join(s15f, "fe_r1", "unbindC", "s00", "fakepid")
+    fake = int(open(pidf).read()) if os.path.isfile(pidf) else None
+    alive = False
+    if fake:
+        try:
+            os.kill(fake, 0); alive = True
+        except OSError:
+            pass
+    check("a hung ladder (no output for GROSCORE_HREMD_STALL=0.05 min): stopped in %.0f s" % took,
+          r.returncode == 1 and took < 60 and "WATCHDOG: leg unbindC r1 no state wrote any output"
+          in r.stdout and "no complete ladder after 1 attempt(s)" in r.stdout,
+          (r.returncode, round(took), r.stdout[-500:]))
+    check("  and its mdrun is gone", fake is not None and not alive, (fake, alive))
 
 print()
 if failures:
