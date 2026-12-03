@@ -2,10 +2,10 @@
 ; 0.250 -> 0.310): the interface springs fading k_inter (1 - lambda) on their chord
 ; of the rigid-translation path, the Boresch distance moving r0 + u at k = lambda
 ; K_r, the angles and dihedrals at k = lambda K_ang (pull-coordN-initB carries
-; the moving references; it needs GROMACS with merge request 6572). 12 ns, of
-; which the first 2 are dropped; exchanges every 2 ps, energies every 2 ps.
+; the moving references; it needs GROMACS with merge request 6572). 20 ns, of
+; which the first 10 are dropped; exchanges every 5 ps, energies every 1 ps.
 ;
-; nsteps 3000000 * dt 0.004 = 12000 ps.
+; nsteps 5000000 * dt 0.004 = 20000 ps.
 
 ; GROMOS 54A8 under the REACTION FIELD it was parametrised with, which is what
 ; makes this tree different from settings/gromos54a8 (that one is PME and is
@@ -19,7 +19,7 @@
 ; dielectric permittivity of 61 beyond the cutoff sphere was added."
 
 integrator               = md
-nsteps                   = 3000000
+nsteps                   = 5000000
 dt                       = 0.004
 mass-repartition-factor  = 3
 
@@ -28,9 +28,9 @@ nstxout-compressed       = 25000
 compressed-x-precision   = 1000
 nstvout                  = 0
 nstfout                  = 0
-nstenergy                = 5000
-nstlog                   = 5000
-nstcalcenergy            = 100
+nstenergy                = 2500
+nstlog                   = 2500
+nstcalcenergy            = 250
 
 comm-mode                = linear
 nstcomm                  = 1000
@@ -79,7 +79,7 @@ restraint-lambdas        = 0 1              ; the leg's ladder, written by make_
 calc-lambda-neighbors    = -1
 dhdl-derivatives         = yes
 dhdl-print-energy        = no
-nstdhdl                  = 500
+nstdhdl                  = 250
 separate-dhdl-file       = yes
 sc-alpha                 = 0
 

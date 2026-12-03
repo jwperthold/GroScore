@@ -38,6 +38,13 @@ WHAT EACH NUMBER ASSUMES.
     when there are two or more.
   * HALVES_DIFFER: the two halves of production disagree by more than three
     combined standard errors. A ladder still drifting shows here first.
+  * Overlap (ovl_next, ovl_min, LOW_OVERLAP): the neighbour elements of MBAR's
+    overlap matrix over EVERY production sample of every state, not over the
+    subsampled ones. The matrix weights each state by its sample count, and
+    subsampling leaves a slowly decorrelating state few samples, so on the
+    subsampled data such a state seemed hardly to overlap its neighbour although
+    their energy distributions did (2KTF stage A, 2026-12-02: 0.018 subsampled,
+    0.29 on all samples, exchange acceptance 0.58).
 """
 import argparse
 import gzip
@@ -208,6 +215,19 @@ def estimate(series, beta, lams, cut):
                 ti=ti, ti_se=ti_se)
 
 
+def neighbour_overlap(series, beta, cut):
+    """[O(k, k+1)] of MBAR's overlap matrix over every sample of each state with time
+    >= cut[0] and < cut[1], the smaller of the two elements where the counts differ
+    (the module docstring, Overlap)."""
+    blocks, Nk = [], []
+    for (t, dhdl, dH) in series:
+        sel = (t >= cut[0]) & (t < cut[1])
+        blocks.append(beta * dH[sel].T)
+        Nk.append(int(sel.sum()))
+    _, _, _, O = est.mbar(np.concatenate(blocks, axis=1), Nk)
+    return [float(min(O[i, i + 1], O[i + 1, i])) for i in range(len(series) - 1)]
+
+
 def fmt(x, p=4):
     if isinstance(x, str):
         return x
@@ -279,7 +299,7 @@ def main():
 
     acc, trips = repl_stats(os.path.join(sdirs[0], "hremd.log"), K)
     acc_arr = np.array(acc, float)
-    ovl_next = [float(full["O"][i, i + 1]) for i in range(K - 1)]
+    ovl_next = neighbour_overlap(series, beta, (a.equil_ps, tend + 1.0))
 
     dG = float(full["f"][-1] * kT)
     se = float(full["dF"][0, -1] * kT)

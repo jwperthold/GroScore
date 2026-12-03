@@ -30,7 +30,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROTO = os.path.join(ROOT, "utils", "fe_protocol.py")
 JOB = os.path.join(ROOT, "job_fe.run")
 
-WANT_ID = "fe-2.0-hremd-7b32d23c"
+WANT_ID = "fe-2.0-hremd-47b21f3f"
 failures = []
 
 
@@ -71,7 +71,7 @@ EDITS = [
     ("every state's production 1 ns longer",
      "\nLEG_PROD_PS = 10000.0\n", "\nLEG_PROD_PS = 11000.0\n", True),
     ("every state's equilibration shorter",
-     "\nLEG_EQUIL_PS = 2000.0\n", "\nLEG_EQUIL_PS = 1000.0\n", True),
+     "\nLEG_EQUIL_PS = 10000.0\n", "\nLEG_EQUIL_PS = 8000.0\n", True),
     ("a state added to stage C's ladder",
      '"C": (0.0, 0.491, 1.0),', '"C": (0.0, 0.33, 0.66, 1.0),', True),
     ("a ramp boundary moved (B/C at 0.166 -> 0.170 nm)",
@@ -84,7 +84,7 @@ EDITS = [
     ("the minimum bound ladder",
      "\nBOUND_MIN_STATES = 6\n", "\nBOUND_MIN_STATES = 8\n", True),
     ("the exchange interval",
-     "\nREPLEX_PS = 2.0 ", "\nREPLEX_PS = 1.0 ", True),
+     "\nREPLEX_PS = 5.0 ", "\nREPLEX_PS = 4.0 ", True),
     ("the per-repeat NPT (NPT_PS 5000 -> 4000)",
      "\nNPT_PS = 5000.0\n", "\nNPT_PS = 4000.0\n", True),
     ("the seeding frames (SEED_FRAMES 50 -> 40)",

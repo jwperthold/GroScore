@@ -87,8 +87,17 @@ energy itself, and the probe frames are samples of its lambda = 0 state
 (measured_schedule). Across the eight structures it is 2-6 kT, except 1DFJ at 31 kT,
 which is why it is not fixed.
 
+LENGTHS AND EXCHANGES (user decision 2026-12-03, after the first 2KTF repeat at 2 + 10
+ns per state and 2 ps exchanges: its first halves exceeded its second halves in 7 of the 8
+stages A-H, dG_bind -49.6 from the first halves and -40.4 from the second, and the
+states from the end of stage A into stage B decorrelated over nanoseconds, g up to 360
+samples of 2 ps): every state runs 20 ns, the first 10 of them dropped, with exchanges
+every 5 ps and its energies to every state written every 1 ps (energies only at the
+exchanges would be valid samples too, but a state that decorrelates in a few ps would
+lose samples, and its correlation time could not be resolved).
+
 COST PER REPEAT: 1.1 ns NVT ladder + 5 ns NPT, 0.5 + 4 ns of seeding, and (6 to 32
-bound + 60 stage states) x 12 ns: 0.8 us with 6 bound states (2KTF), 1.1 us at 32,
+bound + 60 stage states) x 20 ns: 1.3 us with 6 bound states (2KTF), 1.8 us at 32,
 against 4.95 us for fe-1.5's 50 cycles.
 -n in groscore_fe.py counts REPEATS: independent passes through every leg on one
 setup, each from its own equilibration and seeding.
@@ -148,12 +157,13 @@ BOUND_MIN_STATES = 6
 BOUND_MAX_STATES = 32
 
 # Simulated time per state, ps. EQUIL is run with exchanges and dropped by the
-# analysis; PROD is what the estimate is made from.
-LEG_EQUIL_PS = 2000.0
+# analysis; PROD is what the estimate is made from. 10 + 10 ns since 2026-12-03 (the
+# docstring's LENGTHS AND EXCHANGES); 2 + 10 ns before.
+LEG_EQUIL_PS = 10000.0
 LEG_PROD_PS = 10000.0
 
-REPLEX_PS = 2.0      # exchange attempt interval (mdrun -replex)
-DHDL_PS = 2.0        # energy-difference output interval (nstdhdl)
+REPLEX_PS = 5.0      # exchange attempt interval (mdrun -replex); 2 ps before 2026-12-03
+DHDL_PS = 1.0        # energy-difference output interval (nstdhdl); 2 ps before 2026-12-03
 XOUT_PS = 100.0      # compressed coordinates of Protein_Struct, per state
 
 # Per repeat, before the legs: the NVT ladder of the settings tree (nvt_1..5.mdp),

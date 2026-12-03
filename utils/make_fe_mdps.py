@@ -25,6 +25,7 @@ Files, per settings tree:
                         (delta-lambda), x and v written at evenly spaced lambdas
   hremd_unbind<X>.mdp   a state of stage X's ladder, continuing its seed frame
 """
+import math
 import os
 import re
 import sys
@@ -112,7 +113,10 @@ def hremd(text, leg, dt):
     are placeholders: make_boresch.py writes the structure's ladder, job_fe.run the
     state of each replica."""
     nst = lambda ps: int(round(ps / dt))
-    text = set_param(text, "nstcalcenergy", NSTCALCENERGY)
+    # Energies are computed at the energy-difference outputs and the exchanges, and
+    # only there: grompp rounds nstdhdl up to a multiple of nstcalcenergy, and mdrun
+    # evaluates the foreign states every gcd(nstdhdl, nstcalcenergy, -replex) steps.
+    text = set_param(text, "nstcalcenergy", math.gcd(nst(P.DHDL_PS), nst(P.REPLEX_PS)))
     text = set_param(text, "nstenergy", nst(P.DHDL_PS * 10))
     text = set_param(text, "nstlog", nst(P.DHDL_PS * 10))
     if leg["kind"] == "bound":

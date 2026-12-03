@@ -450,9 +450,12 @@ reference motion (`utils/fe_protocol.py`, LAMBDA SPACING):
 
 The stage ladders are sized for the 90th percentile and placed on the median
 profile, which crowds stage I towards its end, where the springs vanish. Each state
-runs 2 ns of equilibration and 10 ns of production, with exchanges every 2 ps. A
-repeat is about 0.8 µs in all (66 states and more), against 4.95 µs for fe-1.5's 50
-cycles.
+runs 10 ns of equilibration and 10 ns of production, with exchanges every 5 ps and
+its energies to every state written every 1 ps. A repeat is about 1.3 µs in all (66 states and more), against
+4.95 µs for fe-1.5's 50 cycles. Until 2026-12-03 a state ran 2 + 10 ns with exchanges
+every 2 ps; on 2KTF the first halves of production then exceeded the second halves in
+7 of the 8 stages A-H, by about 9 kJ/mol in dG_bind, and the states from the end of
+stage A into stage B decorrelated over nanoseconds.
 
 Invocation follows the classic engine, with the same inputs and directory layout:
 
@@ -529,7 +532,7 @@ against u. `Note` carries (a stage's token prefixed with its letter, e.g.
 
 | Token | Meaning |
 |-------|---------|
-| `LOW_OVERLAP` | a neighbour pair overlaps less than 0.03 (overlap matrix); MBAR and BAR are extrapolating there |
+| `LOW_OVERLAP` | a neighbour pair overlaps less than 0.03 (MBAR's overlap matrix over every production sample; on the subsampled ones a slowly decorrelating state, left few samples, looked as if it hardly overlapped); MBAR and BAR are extrapolating there |
 | `LOW_ACCEPTANCE` | a neighbour pair exchanged less than 5 % of the time |
 | `HALVES_DIFFER` | the two halves of production disagree by more than three combined errors |
 | `BAR_MBAR_DIFFER` | the two estimators disagree by more than three combined errors |
