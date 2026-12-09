@@ -426,7 +426,9 @@ not yet in a release), and mdrun evaluates every state's pull energy at every ot
 state exactly. The reference moves on a straight line in lambda, while the springs'
 arc is curved, so the ramp keeps fe-1.5's nine stages, each with its own chord, and
 each stage is one ladder. A GROMACS without the change reads `initB` as an unknown
-key and drops it; `job_fe.run` checks every grompp for that and stops the task.
+key and drops it; `job_fe.run` checks every grompp for that and stops the task,
+and a setup, a preparation and a stage ladder (for the MPI build too) first grompp a
+two-atom test system and refuse to start on a GROMACS that drops the key.
 
 **Lambda states.** Neighbouring states are placed at equal increments of a ladder's
 thermodynamic length, the integral of sd(dH/dλ)/kT over lambda, aiming at 1.5 kT

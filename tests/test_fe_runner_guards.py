@@ -57,10 +57,11 @@ control flow, in seconds.
       no checkpoint is removed and run again from step 0 (GROSCORE_LEG_RETRIES
       attempts) and then fails without a .done; one whose estimate fails gets no
       .done and keeps its states.
- [12] A GROMACS WITHOUT pull-coordN-initB (merge request 6572) is refused: a grompp
-      that reads it as an unknown key stops the seeding (at seed_eq, which carries
-      stage A's block) and a stage ladder, with a message naming the change, before
-      anything runs on it; the bound leg, which moves no reference, runs.
+ [12] A GROMACS WITHOUT pull-coordN-initB (merge request 6572) is refused: the
+      runner's own check (a two-atom grompp whose mdout must keep the key) stops a
+      setup before stage 0, a preparation before its NVT, and a stage ladder (gmx or
+      GROSCORE_GMX_MPI) before it builds, or reads the checkpoints of, any state;
+      the bound leg, which moves no reference, runs.
 
  [15] AN UNFINISHED LADDER GOES ON FROM THE CHECKPOINTS OF ITS STATES (USER
       2026-12-02), and a hung one is stopped. The newest set that goes together:
@@ -111,10 +112,11 @@ def check(name, ok, detail=""):
 FAKE_GMX = r"""#!/bin/bash
 echo "$*" >> "$GMXLOG"
 sub=$1; shift
-out=""; deffnm=""; dhdl=""; pf=""; chk=""; cpt=""; tpr=""
+out=""; deffnm=""; dhdl=""; pf=""; chk=""; cpt=""; tpr=""; po=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out=$2; shift ;;
+    -po) po=$2; shift ;;
     -cp) cpt=$2; shift ;;
     -s) tpr=$2; shift ;;
     -deffnm) deffnm=$2; shift ;;
@@ -131,6 +133,11 @@ case "$sub" in
     if [[ -n "$FAKE_NO_INITB" && -n "$chk" ]] && grep -Eq '^pull-coord[0-9]+-initB' "$chk"; then
       echo "WARNING 1 [file $chk, line 300]:"
       echo "  Unknown left-hand 'pull-coord1-initB' in parameter file"
+    fi
+    # -po: the parameters as read, which drops the key it does not know.
+    if [[ -n "$po" && -n "$chk" ]]; then
+      if [[ -n "$FAKE_NO_INITB" ]]; then grep -Ev '^ *pull-coord[0-9]+-initB' "$chk" > "$po"
+      else cp "$chk" "$po"; fi
     fi
     if [[ -n "$out" ]]; then [[ "$out" == *.tpr ]] || out="$out.tpr"; echo "fake tpr" > "$out"; fi ;;
   mdrun)
@@ -167,6 +174,21 @@ exit 0
 # once, then the run hangs that long, writing nothing (a TERM ends it).
 FAKE_GMX_MPI = r"""#!/bin/bash
 echo "gmx_mpi $*" >> "$GMXLOG"
+# grompp (job_fe.run's initB check): -po gets the parameters as read, without
+# pull-coordN-initB for a GROMACS without merge request 6572 (FAKE_NO_INITB, or
+# FAKE_MPI_NO_INITB for this MPI build alone).
+if [[ "$1" == grompp ]]; then
+  shift; f=""; po=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in -f) f=$2; shift ;; -po) po=$2; shift ;; esac
+    shift
+  done
+  if [[ -n "$po" && -n "$f" ]]; then
+    if [[ -n "$FAKE_NO_INITB$FAKE_MPI_NO_INITB" ]]; then grep -Ev '^ *pull-coord[0-9]+-initB' "$f" > "$po"
+    else cp "$f" "$po"; fi
+  fi
+  exit 0
+fi
 shift
 dirs=(); multi=0; deffnm=hremd; dhdl=dhdl.xvg; cpi=""
 while [[ $# -gt 0 ]]; do
@@ -981,24 +1003,53 @@ with tempfile.TemporaryDirectory() as tmp:
     s12 = crafted(sb, "S12", proto=WANT_ID)
     r = sb.job(s12, ("--prep", "1"), GROSCORE_NUMCYCLES="2", FAKE_NO_INITB="1")
     g = sb.gmx()
-    check("--prep: seed_eq (stage A's block at lambda 0) stops on the unknown-key warning, exit 1",
-          r.returncode == 1 and "does not know pull-coordN-initB" in r.stdout
-          and "merge_requests/6572" in r.stdout
-          and "Repeat 1 FAILED in its equilibration" in r.stdout, (r.returncode, r.stdout[-400:]))
-    check("  the NPT before it ran, seed_eq never ran and kept no tpr, no prep.done",
-          any("-o fe_r1/npt " in l for l in g)
-          and not [l for l in g if l.startswith("mdrun") and "seed_" in l]
-          and not os.path.exists(os.path.join(s12, "fe_r1", "seed_eq.tpr"))
-          and not os.path.exists(os.path.join(s12, "fe_r1", "prep.done")),
-          ([l for l in g if "seed_" in l][:3], ls(os.path.join(s12, "fe_r1"), 40)))
+    check("--prep: the initB check stops it before its NVT, exit 1, naming the change",
+          r.returncode == 1 and "does not read" in r.stdout and "pull-coordN-initB" in r.stdout
+          and "merge_requests/6572" in r.stdout and "Repeat 1 was not started" in r.stdout,
+          (r.returncode, r.stdout[-400:]))
+    check("  nothing ran, no prep.done, no lock left",
+          not [l for l in g if l.startswith("mdrun")]
+          and not [l for l in g if l.startswith("grompp") and "fe_r1/" in l]
+          and not os.path.exists(os.path.join(s12, "fe_r1", "prep.done"))
+          and not os.path.exists(os.path.join(s12, "fe_r1", "prep.lock")),
+          (g[:3], ls(os.path.join(s12, "fe_r1"), 40)))
+    r = sb.job(s12, ("--prep", "1"), GROSCORE_NUMCYCLES="2")
+    check("  on a GROMACS that reads it the same task runs, and says so",
+          r.returncode == 0 and "GROMACS reads pull-coordN-initB: gmx" in r.stdout
+          and os.path.isfile(os.path.join(s12, "fe_r1", "prep.done")), (r.returncode, r.stdout[-300:]))
+    s12s = sb.struct("S12s")
+    r = sb.job(s12s, ("--setup",), FAKE_NO_INITB="1")
+    check("--setup: stopped before stage 0 (no pdb2gmx, no stub), exit 1, no status line",
+          r.returncode == 1 and "The setup did not start" in r.stdout
+          and not [l for l in sb.gmx() if not l.startswith("grompp -f t.mdp")]
+          and sb.status("S12s") == [], (r.returncode, sb.status("S12s"), r.stdout[-300:]))
     s12b = crafted(sb, "S12b", proto=WANT_ID, prepared=True)
     r = sb.job(s12b, ("--leg", "unbindA", "1"), GROSCORE_NUMCYCLES="2", FAKE_NO_INITB="1")
-    check("--leg of a stage: stops at its first state's grompp, no mpirun, no states left",
-          r.returncode == 1 and "does not know pull-coordN-initB" in r.stdout
+    check("--leg of a stage: the initB check stops it before any state is built, no mpirun",
+          r.returncode == 1 and "does not read" in r.stdout
+          and "Leg unbindA of repeat 1 did not run" in r.stdout
+          and not [l for l in sb.gmx() if l.startswith("mpirun")]
+          and not grompps(sb, "fe_r1/unbindA/")
+          and not os.path.exists(os.path.join(s12b, "fe_r1", "unbindA"))
+          and not os.path.exists(os.path.join(s12b, "fe_r1", "unbindA.lock")),
+          (r.returncode, r.stdout[-300:]))
+    r = sb.job(s12b, ("--leg", "unbindA", "1"), GROSCORE_NUMCYCLES="2", FAKE_MPI_NO_INITB="1")
+    check("--leg of a stage whose GROSCORE_GMX_MPI lacks it: the same, naming gmx_mpi",
+          r.returncode == 1 and "FAILED: gmx_mpi" in r.stdout
+          and "Leg unbindA of repeat 1 did not run" in r.stdout
           and not [l for l in sb.gmx() if l.startswith("mpirun")]
           and not os.path.exists(os.path.join(s12b, "fe_r1", "unbindA"))
           and not os.path.exists(os.path.join(s12b, "fe_r1", "unbindA.lock")),
           (r.returncode, r.stdout[-300:]))
+    ladder(s12b, 1, "unbindC", finished=False)   # left unfinished by an earlier task
+    r = sb.job(s12b, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2", FAKE_NO_INITB="1")
+    check("an unfinished stage ladder on such a GROMACS (poscon H, 2026-12-09): states kept,",
+          r.returncode == 1 and "Leg unbindC of repeat 1 did not run" in r.stdout
+          and "no set" not in r.stdout and not [l for l in sb.gmx() if l.startswith("mpirun")]
+          and all(os.path.isfile(os.path.join(s12b, "fe_r1", "unbindC", "s%02d" % k, "hremd.tpr"))
+                  for k in range(len(LAM["unbindC"]))), (r.returncode, r.stdout[-300:]))
+    check("  its checkpoints never read with that gmx",
+          not [l for l in sb.gmx() if l.startswith("dump")], [l for l in sb.gmx() if l.startswith("dump")][:2])
     r = sb.job(s12b, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="2", FAKE_NO_INITB="1")
     check("  the bound leg, whose block moves no reference, runs on it",
           r.returncode == 0 and os.path.isfile(os.path.join(s12b, "fe_r1", "bound.done")),

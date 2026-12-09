@@ -689,6 +689,90 @@ if [[ "$MODE" == "archive" ]]; then
   esac
 fi
 
+# THE GROMACS OF THIS TASK MUST READ pull-coordN-initB (merge request 6572). Every
+# stage ladder moves its references with it, and a stock grompp only warns about
+# the unknown key and drops it. grompp_logged (repeat phase) stops a task on that
+# warning, but the setup grompps nothing that carries initB through to a run (the
+# make_boresch.py readback leaves it out on purpose), so a setup on a stock GROMACS
+# completed and the failure came 3.5 h later, at the preparation's seed_eq (poscon,
+# 2026-12-06). So a setup that will run, a preparation before its NVT and a stage
+# ladder before it builds or continues its states (gmx and $GMX_MPI, whose grompp
+# runs without a launcher)
+# first grompp a two-atom system whose pull block carries initB, and stop unless
+# the mdout.mdp grompp writes keeps the key. The bound leg moves no reference and
+# is not checked. About a second, in a temporary directory.
+gmx_reads_initB() {   # gmx_reads_initB BINARY: 0 if its grompp keeps pull-coordN-initB
+  local bin=$1 d rc
+  d=$(mktemp -d "${TMPDIR:-/tmp}/groscore_initB.XXXXXX") || return 1
+  cat > $d/t.top <<'EOF'
+[ defaults ]
+1 1 no 1.0 1.0
+[ atomtypes ]
+AR 39.948 0.0 A 0.0 0.0
+[ moleculetype ]
+AR 1
+[ atoms ]
+1 AR 1 AR AR 1 0.0 39.948
+[ system ]
+GroScore initB check
+[ molecules ]
+AR 2
+EOF
+  cat > $d/t.gro <<'EOF'
+GroScore initB check
+2
+    1AR      AR    1   1.000   1.000   1.000
+    2AR      AR    2   2.000   1.000   1.000
+   3.00000   3.00000   3.00000
+EOF
+  printf '[ a1 ]\n1\n[ a2 ]\n2\n' > $d/t.ndx
+  cat > $d/t.mdp <<'EOF'
+integrator           = md
+nsteps               = 0
+cutoff-scheme        = Verlet
+coulombtype          = Cut-off
+pull                 = yes
+pull-ngroups         = 2
+pull-ncoords         = 1
+pull-group1-name     = a1
+pull-group2-name     = a2
+pull-coord1-type     = umbrella
+pull-coord1-geometry = distance
+pull-coord1-groups   = 1 2
+pull-coord1-k        = 100
+pull-coord1-init     = 1.0
+pull-coord1-initB    = 1.2
+free-energy          = yes
+init-lambda-state    = 0
+restraint-lambdas    = 0 1
+EOF
+  ( cd $d && "$bin" grompp -f t.mdp -c t.gro -p t.top -n t.ndx -o t.tpr -po out.mdp \
+      -maxwarn 10 > grompp.log 2>&1 )
+  if grep -Eq '^[[:space:]]*pull-coord1-initB[[:space:]]*=' $d/out.mdp 2>/dev/null; then
+    rc=0
+  else
+    rc=1
+    INITB_WHY=$(grep -m1 -E "Unknown left-hand|Fatal error|not found|command not found" \
+                $d/grompp.log 2>/dev/null | sed 's/^[[:space:]]*//')
+  fi
+  rm -rf "$d"
+  return $rc
+}
+require_initB() {     # require_initB WHAT BINARY...: 0, or a FAILED message and 1
+  local what=$1 bin; shift
+  for bin in "$@"; do
+    INITB_WHY=""
+    if ! gmx_reads_initB "$bin"; then
+      echo "FAILED: $bin ($(command -v "$bin" || echo 'not found')) does not read"
+      echo "  pull-coordN-initB${INITB_WHY:+ ($INITB_WHY)}. The stage ladders move their pull"
+      echo "  references with it, which needs GROMACS with merge request 6572"
+      echo "  (https://gitlab.com/gromacs/gromacs/-/merge_requests/6572): put such a build"
+      echo "  first on PATH for gmx and name its MPI build in GROSCORE_GMX_MPI. $what"
+      return 1
+    fi
+  done
+  echo "GROMACS reads pull-coordN-initB: $* ($(command -v "$1"))."
+}
 # A SETUP NEVER CERTIFIES REPEATS IT DID NOT START. protocol_id.gs, written when a
 # setup completes, is what lets a repeat run (see the repeat phase), so a setup run
 # again in a directory that already holds repeats (fe_r<R>/) or fe-1.5 cycles
@@ -724,6 +808,12 @@ if [[ "$TASK" != 1 && ! -f setup.done ]] && cycles_started; then
     echo $STRUCT_ID "SETUP_FAIL" >> ../results_0.gs
     exit 0
   fi
+fi
+
+# A setup that will run stops here (gmx_reads_initB above), before stage 0 builds anything; it writes no
+# status line, as nothing is wrong with the structure.
+if [[ "$TASK" != 1 && ! -f setup.done ]]; then
+  require_initB "The setup did not start." gmx || exit 1
 fi
 
 # Restart recovery: detect and clean up stale intermediate files from failed runs.
@@ -2377,6 +2467,7 @@ do_prep() {
   fi
   claim_task $RD/prep.lock "prep r$R" || return 1
   protocol_ok "Repeat $R" || { release_task_lock; return 1; }
+  require_initB "Repeat $R was not started." gmx || { release_task_lock; return 1; }
   echo "=== FE repeat $R of $NUMREPEATS: equilibration and seeding ==="
   if ! { eq_stage $RD/nvt_1 $MDP_DIR/nvt_1.mdp "" 60m \
          && eq_stage $RD/nvt_2 $MDP_DIR/nvt_2.mdp $RD/nvt_1 60m \
@@ -2671,6 +2762,7 @@ ladder_watchdog() {
 do_leg() {
   local LEG=$1 R=$2 RD=fe_r$2 LD=fe_r$2/$1 li lams ns k sd mdp tries i ok t f res
   local equil prod kind share span=() cpi cpt cfiles cmin cmax ctime cont_step why
+  local mpi_initB=""
   if [[ -f $RD/$LEG.done ]]; then
     echo "Repeat $R leg $LEG: done already (fe_r$R/$LEG.done)."
     return 0
@@ -2696,6 +2788,16 @@ do_leg() {
   i=1
   cont_step=""
   while ! ladder_done $LD $ns; do
+    if [[ "$kind" == stage && -z "$mpi_initB" ]]; then
+      # gmx grompps the states and reads their tpr and checkpoints (ladder_unit,
+      # cpt_field), and the ranks run $GMX_MPI: both must read initB
+      # (gmx_reads_initB, top of this file). Checked first, once per task, as a
+      # stock gmx cannot read the tpr either and would make a split checkpoint set
+      # look as if it did not go together (poscon stage H, 2026-12-09).
+      require_initB "Leg $LEG of repeat $R did not run; its states are kept." gmx "$GMX_MPI" \
+        || { release_task_lock; return 1; }
+      mpi_initB=1
+    fi
     if [[ $i -gt $tries ]]; then
       echo "Repeat $R leg $LEG FAILED: no complete ladder after $tries attempt(s) (see the"
       echo "  hremd.log of its states in $LD/)."
