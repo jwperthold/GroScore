@@ -1,6 +1,38 @@
 #!/bin/bash
 #
 
+# ---- PYTHON ENVIRONMENT (the same text in job.run and job_fe.run) ----
+#
+# Every utils/ script below is called as bare `python3`, so the job needs an
+# interpreter that has numpy, scipy, openmm, pdbfixer and the OpenFF stack. That
+# used to come from the submitting shell: ~/.bashrc activated a conda env and
+# sbatch copied its PATH into the job. Relying on that cost two days of runs in
+# December 2026: a `conda install` of the OpenFF stack went into whichever env was
+# active and conda-forge replaced its CUDA pytorch with the CPU build, which no
+# job noticed until the GPU work silently ran on the CPU. A job therefore picks
+# its own interpreter and never depends on who submitted it.
+#
+# GROSCORE_PYTHON_BIN overrides (the bin directory, not the binary). Otherwise a
+# python3 that already imports what GroScore needs is kept, so an activated env
+# still works, and only a python3 that does not is replaced by the groscore env.
+if [[ -n "${GROSCORE_PYTHON_BIN:-}" ]]; then
+  PATH="$GROSCORE_PYTHON_BIN:$PATH"
+elif ! python3 -c 'import numpy, scipy' >/dev/null 2>&1; then
+  for _cand in "$HOME/anaconda3/envs/groscore/bin" "$HOME/miniconda3/envs/groscore/bin" \
+               "$HOME/conda/envs/groscore/bin"; do
+    if [[ -x "$_cand/python3" ]]; then PATH="$_cand:$PATH"; break; fi
+  done
+  unset _cand
+fi
+export PATH
+if ! python3 -c 'import numpy, scipy' >/dev/null 2>&1; then
+  echo "[ERROR] python3 ($(command -v python3 || echo none)) cannot import numpy and scipy." >&2
+  echo "[ERROR] Set GROSCORE_PYTHON_BIN to the bin directory of an env that has the" >&2
+  echo "[ERROR] GroScore stack (numpy, scipy, openmm, pdbfixer, openff-toolkit)," >&2
+  echo "[ERROR] e.g. GROSCORE_PYTHON_BIN=\$HOME/anaconda3/envs/groscore/bin" >&2
+  exit 1
+fi
+
 nt=${GROSCORE_NT:-${SLURM_CPUS_PER_TASK:-${SLURM_NTASKS:-4}}}
 
 # Local multi-GPU mode (groscore.py --run-local): utils/local_runner.py runs many
