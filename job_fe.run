@@ -15,9 +15,15 @@
 # GROSCORE_PYTHON_BIN overrides (the bin directory, not the binary). Otherwise a
 # python3 that already imports what GroScore needs is kept, so an activated env
 # still works, and only a python3 that does not is replaced by the groscore env.
+#
+# THE PROBE IMPORTS openmm AND pdbfixer, NOT JUST numpy AND scipy. fix_pdb.py and
+# cap_termini.py run for every structure and need both, and the first version of
+# this check asked only for numpy and scipy -- which the rebuilt openfold3 env has,
+# while openmm, pdbfixer and the OpenFF stack live only in groscore. It would have
+# kept an inference env and failed all 753 structures of 9050012 in stage 0.
 if [[ -n "${GROSCORE_PYTHON_BIN:-}" ]]; then
   PATH="$GROSCORE_PYTHON_BIN:$PATH"
-elif ! python3 -c 'import numpy, scipy' >/dev/null 2>&1; then
+elif ! python3 -c 'import numpy, scipy, openmm, pdbfixer' >/dev/null 2>&1; then
   for _cand in "$HOME/anaconda3/envs/groscore/bin" "$HOME/miniconda3/envs/groscore/bin" \
                "$HOME/conda/envs/groscore/bin"; do
     if [[ -x "$_cand/python3" ]]; then PATH="$_cand:$PATH"; break; fi
@@ -25,8 +31,8 @@ elif ! python3 -c 'import numpy, scipy' >/dev/null 2>&1; then
   unset _cand
 fi
 export PATH
-if ! python3 -c 'import numpy, scipy' >/dev/null 2>&1; then
-  echo "[ERROR] python3 ($(command -v python3 || echo none)) cannot import numpy and scipy." >&2
+if ! python3 -c 'import numpy, scipy, openmm, pdbfixer' >/dev/null 2>&1; then
+  echo "[ERROR] python3 ($(command -v python3 || echo none)) cannot import numpy, scipy, openmm and pdbfixer." >&2
   echo "[ERROR] Set GROSCORE_PYTHON_BIN to the bin directory of an env that has the" >&2
   echo "[ERROR] GroScore stack (numpy, scipy, openmm, pdbfixer, openff-toolkit)," >&2
   echo "[ERROR] e.g. GROSCORE_PYTHON_BIN=\$HOME/anaconda3/envs/groscore/bin" >&2
