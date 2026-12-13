@@ -478,9 +478,12 @@ them from there. Per structure it submits a setup job (`job_fe.run --setup`: sta
 ramp stage in turn, whose frames start that stage's states) and one job per leg
 (`job_fe.run --leg bound|unbindA|...|unbindI R`), each after the one it needs. A leg job asks
 SLURM for one task per lambda state, a setup job for one task with
-`--threads-per-job` CPUs per probe replica; `--leg-gpus N` sets a leg's GPUs. With
-`--run-local` a leg occupies one slot per state and a setup one per probe replica,
-and both see every GPU. No simulation runs more than 4 OpenMP threads. Without
+`--threads-per-job` CPUs per probe replica; `--leg-gpus N` sets a leg's GPUs, which
+its ranks share (SLURM only). With `--run-local` a leg occupies one slot per state, a
+setup one per probe replica and a preparation one, of `--ngpus × --jobs-per-gpu`
+slots (`--run-local` only, by default one slot per CPU thread: the threads divided
+by `--ngpus`, 24 on a 24-thread machine with one GPU; a job larger than all of them
+runs alone), and legs and setups see every GPU. No simulation runs more than 4 OpenMP threads. Without
 `--threads-per-job` a single simulation runs 1, and the probe replicas and a leg's
 ranks share the CPU threads they may use, at most 4 each; `--threads-per-job N` (at
 most 4) gives every simulation at most N, singles, probe replicas and ranks alike
@@ -497,7 +500,8 @@ called with `-n <states>`). Setup and preparation use `gmx` as before. Both must
 be builds with merge request 6572.
 Each rank runs as many OpenMP threads as the CPU threads the leg may use allow, at
 most 4 (or `--threads-per-job`) and at least 1: with `--run-local` the runner grants a leg the machine's free
-threads (less one per rank of each job ready to run beside it), under SLURM the job's
+threads (less one per rank of each job ready to run beside it, and only the whole
+threads per rank it will use, so the rest stays free), under SLURM the job's
 allocation counts (srun gets `-c` to match), and a leg started by hand uses every
 thread of the machine. Only a ladder with more ranks than threads oversubscribes the
 CPU, at one thread per rank, and the job log says so. `GROSCORE_HREMD_NTOMP` fixes the

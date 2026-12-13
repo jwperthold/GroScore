@@ -37,7 +37,10 @@
 #     simulation of each job that is ready now and would fit into the slots left
 #     over, so the first one does not take the threads its neighbours need. The
 #     grant goes to the job as GROSCORE_JOB_THREADS, and job_fe.run gives each
-#     simulation the largest share of it up to that cap, at least 1. Every job
+#     simulation the largest share of it up to that cap, at least 1. So the grant
+#     is rounded down to a whole share per simulation, n x c threads, and what is
+#     left over stays free for other jobs: 8 threads for 6 ranks run 1 each, and
+#     counting all 8 kept 2 threads idle that a later job could have used. Every job
 #     gets the cap as GROSCORE_MAX_NTOMP, which job_fe.run applies to its single
 #     simulations too. Such a job starts only when at least one thread per
 #     simulation is free, unless nothing else runs: only a job with more
@@ -325,7 +328,9 @@ class Runner:
     if free < n:                  # nothing else runs (_fits): more ranks than threads
       return max(1, free)
     keep = self._ready_need(self.slots - self.used - min(n, self.slots))
-    return min(self.ntomp_max * n, max(n, free - keep))
+    # What job_fe.run will use of it (fit_ntomp on one node): c threads for each
+    # of the n simulations, c = share // n up to ntomp_max. Only that is counted.
+    return n * max(1, min(self.ntomp_max, max(n, free - keep) // n))
 
   def _next_runnable(self):
     """First pending job whose dependencies have all finished and whose slots are

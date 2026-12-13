@@ -15,8 +15,10 @@ real runner on job lists of jobs that record when they start and end:
       job on 1 GPU x 8 is a pool of 5, not of 1.
   [5] the CPU-thread budget of the legs: a leg alone gets up to 4 threads per rank
       of the free threads, less one per rank of the jobs ready beside it that fit
-      the slots left over; a leg waits for one free thread per rank while anything
-      runs, and one with more ranks than threads runs alone, oversubscribing.
+      the slots left over, rounded down to whole threads per rank (what job_fe.run
+      uses), the rest left free; a leg waits for one free thread per rank while
+      anything runs, and one with more ranks than threads runs alone,
+      oversubscribing.
   [6] groscore_fe.py --threads-per-job N ("ntomp_max": N in the job file) caps the
       grant at N per rank, and every job is told the cap (GROSCORE_MAX_NTOMP);
       launch_local writes it into the job file, 4 when not given.
@@ -157,15 +159,17 @@ try:
                      [{"name": "legA", "slots": 3, "gpu_all": True, "t": 0.8},
                       {"name": "legB", "slots": 5, "gpu_all": True, "t": 0.8}], slots=8, cpus=12)
     iv = intervals(ev)
-    check("legs of 3 and 5 ranks on 12 threads: the first keeps 5 for the second (7, 5)",
-          grants(ev) == {"legA": "7", "legB": "5"}, grants(ev))
+    check("legs of 3 and 5 ranks on 12 threads: the first keeps 5 for the second and "
+          "is granted the 6 its 3 ranks use of 7 (6, 5)",
+          grants(ev) == {"legA": "6", "legB": "5"}, grants(ev))
     check("  and they run side by side", set(iv) == {"legA", "legB"} and overlap(iv, "legA", "legB"), iv)
     p, ev = run_jobs(os.path.join(work, "five_d"),
                      [{"name": "legA", "slots": 4, "gpu_all": True, "t": 0.8},
                       {"name": "legB", "slots": 4, "gpu_all": True, "t": 0.4}], slots=8, cpus=6)
     iv = intervals(ev)
-    check("two 4-rank legs on 6 threads: the second waits for 4 free threads (4, then 6)",
-          grants(ev) == {"legA": "4", "legB": "6"}, grants(ev))
+    check("two 4-rank legs on 6 threads: the second waits for 4 free threads (4, then "
+          "the 4 its ranks use of 6)",
+          grants(ev) == {"legA": "4", "legB": "4"}, grants(ev))
     check("  so they never overlap", set(iv) == {"legA", "legB"} and not overlap(iv, "legA", "legB"), iv)
     p, ev = run_jobs(os.path.join(work, "five_e"),
                      [{"name": "p1", "t": 0.6}, {"name": "big", "slots": 6, "gpu_all": True},
@@ -175,6 +179,21 @@ try:
           grants(ev).get("big") == "4" and set(iv) == {"p1", "big", "p2"}
           and not overlap(iv, "big", "p1") and not overlap(iv, "big", "p2"), (grants(ev), iv))
     check("  the runner exited 0", p.returncode == 0, p.stderr[-300:])
+    # 12 threads: the 4-rank leg would be granted 11 less the 1 of the single job
+    # ready beside it, of which its ranks use 8 (2 each). Counting all 11 left 1
+    # free once the single job ended, and the 3-rank leg waited for the first leg
+    # to end; counting 8 leaves 4, and it starts beside it.
+    p, ev = run_jobs(os.path.join(work, "five_f"),
+                     [{"name": "legA", "slots": 4, "gpu_all": True, "t": 1.5},
+                      {"name": "single", "t": 0.1},
+                      {"name": "legB", "slots": 3, "gpu_all": True, "deps": ["single"]}],
+                     slots=16, cpus=12)
+    iv = intervals(ev)
+    check("a 4-rank leg with a grant of 11 is granted the 8 it uses (2 per rank)",
+          grants(ev).get("legA") == "8", grants(ev))
+    check("  so a 3-rank leg ready later starts beside it, on 3 of the 4 left",
+          grants(ev).get("legB") == "3" and set(iv) >= {"legA", "legB"}
+          and overlap(iv, "legA", "legB"), (grants(ev), iv))
 
     print("\n[6] --threads-per-job caps the threads per rank")
 

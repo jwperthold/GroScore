@@ -83,17 +83,21 @@ parser.add_argument('--slurm', type=str, default=None,
                     help="SLURM template name from slurm/ (default: workstation; a --restart "
                          "without it uses the template of the previous submission).")
 parser.add_argument('--leg-gpus', dest='leg_gpus', type=int, default=None, metavar='N',
-                    help="GPUs to request for each leg job under SLURM (sbatch --gres=gpu:N, "
-                         "which overrides the template's). A leg job also asks for one task "
-                         "per lambda state. Default: the template's request.")
+                    help="SLURM only: GPUs to request for each leg job, and each --sequential "
+                         "job (sbatch --gres=gpu:N, which overrides the template's); the ranks "
+                         "of the ladder share them. A leg job also asks for one task per lambda "
+                         "state. Default: the template's request.")
 parser.add_argument('--run-local', dest='run_local', action='store_true',
                     help="Run on this machine instead of submitting to SLURM. Requires --ngpus.")
 parser.add_argument('--ngpus', type=int, default=0, metavar='N',
                     help="Number of GPUs on this machine (mandatory with --run-local).")
-parser.add_argument('--jobs-per-gpu', dest='jobs_per_gpu', type=int, default=8, metavar='N',
-                    help="Concurrent single-rank jobs per GPU in --run-local mode (default: 8). "
-                         "A leg job occupies one slot per lambda state; one that is larger than "
-                         "the pool runs alone. 0 starts every job at once.")
+parser.add_argument('--jobs-per-gpu', dest='jobs_per_gpu', type=int, default=None, metavar='N',
+                    help="--run-local only: simulations per GPU that run at once (default: "
+                         "the CPU threads this process may use divided by --ngpus, at least 1, "
+                         "so one slot per CPU thread), so the runner has --ngpus x N slots. A preparation takes one, a setup "
+                         "one per probe replica, a leg one per lambda state; a job larger than "
+                         "all slots runs alone. 0: as many slots as all jobs together, so only "
+                         "the CPU threads limit what runs at once.")
 parser.add_argument('--threads-per-job', dest='threads_per_job', type=int, default=None,
                     metavar='N',
                     help="OpenMP threads of every simulation, at most 4: a single one (the "
@@ -123,10 +127,16 @@ if args.run_local and args.ngpus < 1:
   parser.error("--run-local needs --ngpus N: the number of GPUs the jobs are distributed over")
 if args.ngpus and not args.run_local:
   parser.error("--ngpus only applies to --run-local; SLURM allocates GPUs itself")
+if args.jobs_per_gpu is not None and not args.run_local:
+  parser.error("--jobs-per-gpu only applies to --run-local; under SLURM every job is "
+               "queued on its own")
+if args.leg_gpus is not None and args.run_local:
+  parser.error("--leg-gpus only applies under SLURM; with --run-local every leg and setup "
+               "uses all --ngpus GPUs")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "utils"))
 import fe_protocol as P
-from local_runner import launch_local, print_local_status, MAX_NTOMP
+from local_runner import launch_local, print_local_status, MAX_NTOMP, cpu_threads
 import slurm_settings
 
 # No simulation runs more than MAX_NTOMP OpenMP threads (USER 2026-12-01), so neither
@@ -137,6 +147,12 @@ if args.threads_per_job is not None:
           % (args.threads_per_job, MAX_NTOMP, MAX_NTOMP))
     args.threads_per_job = MAX_NTOMP
   args.threads_per_job = max(1, args.threads_per_job)
+# One slot per CPU thread unless asked otherwise: a simulation needs at least one, and
+# a leg or setup does not start without one free per simulation anyway.
+if args.run_local and args.jobs_per_gpu is None:
+  args.jobs_per_gpu = max(1, cpu_threads() // args.ngpus)
+  print("--jobs-per-gpu %d: %d CPU threads over %d GPU(s), the default."
+        % (args.jobs_per_gpu, cpu_threads(), args.ngpus))
 # A single simulation's threads (GROSCORE_NT, --cpus-per-task), and the most any
 # simulation of a job of several (probe replicas, a ladder's ranks) is given.
 SINGLE_THREADS = args.threads_per_job or 1
