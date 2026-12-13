@@ -47,7 +47,8 @@ parser = argparse.ArgumentParser(
     description="GroScore-FE: absolute binding free energy from replica-exchange lambda ladders.")
 parser.add_argument('-n', '--numruns', type=int, default=None,
                     help="Independent REPEATS per structure: each runs its own equilibration, "
-                         "seeding pull and both legs on the one setup. Remembered in "
+                         "seeding and every leg (bound, unbindA .. unbindI) on the one "
+                         "setup. Remembered in "
                          "run_config.gs (default: the remembered value, or 1 for a fresh "
                          "directory). With two or more, the interval of dG_bind is the "
                          "repeat-to-repeat t-interval. Re-run with a larger value plus "
@@ -93,21 +94,26 @@ parser.add_argument('--jobs-per-gpu', dest='jobs_per_gpu', type=int, default=8, 
                     help="Concurrent single-rank jobs per GPU in --run-local mode (default: 8). "
                          "A leg job occupies one slot per lambda state; one that is larger than "
                          "the pool runs alone. 0 starts every job at once.")
-parser.add_argument('--threads-per-job', dest='threads_per_job', type=int, default=1, metavar='N',
-                    help="OpenMP threads of a single simulation (a preparation's NVT, NPT "
-                         "and seeding), at most 4 (default: 1); under SLURM also the CPUs a "
-                         "setup asks for per probe replica and a leg per rank. The probe "
-                         "replicas and a leg's ranks fill the CPU threads they may use, at most "
-                         "4 each: with --run-local those the runner grants, under SLURM the "
-                         "allocation.")
+parser.add_argument('--threads-per-job', dest='threads_per_job', type=int, default=None,
+                    metavar='N',
+                    help="OpenMP threads of every simulation, at most 4: a single one (the "
+                         "minimisations, a preparation's NVT, NPT and seeding), each probe "
+                         "replica of a setup and each rank of a leg; under SLURM also the CPUs "
+                         "a setup asks for per probe replica and a leg per rank. Not given, a "
+                         "single simulation runs 1 thread, and the probe replicas and a leg's "
+                         "ranks fill the CPU threads they may use, at most 4 each: with "
+                         "--run-local those the runner grants, under SLURM the allocation. "
+                         "Not remembered: each submission uses its own value.")
 parser.add_argument('--restart', action='store_true',
                     help="Submit again for an existing run: re-queues missing or failed "
                          "preparations and legs and, with a larger -n, adds repeats.")
 parser.add_argument('--inject-job-run', action='store_true',
                     help="Install this job_fe.run into archived (.tar.gz) structures that get "
                          "jobs submitted. Without it an archived structure is NOT submitted.")
-parser.add_argument('--temp', type=float, default=None,
-                    help="Temperature in K (default: 310). Remembered in run_config.gs.")
+# fe-1.5 scored its works at --temp. Every estimate is now made in the job, at the
+# ref_t of the mdps (fe_analysis.py, make_boresch.py), and so is pKD here, so the
+# option is accepted for old command lines and has no effect.
+parser.add_argument('--temp', type=float, default=None, help=argparse.SUPPRESS)
 parser.add_argument('--sequential', action='store_true',
                     help="One job per structure running the setup, then every repeat's "
                          "preparation and legs in turn (needs an allocation as large as the "
@@ -125,11 +131,16 @@ import slurm_settings
 
 # No simulation runs more than MAX_NTOMP OpenMP threads (USER 2026-12-01), so neither
 # a local job nor a rank under SLURM is given more.
-if args.threads_per_job > MAX_NTOMP:
-  print("--threads-per-job %d: at most %d OpenMP threads per simulation, so %d is used."
-        % (args.threads_per_job, MAX_NTOMP, MAX_NTOMP))
-  args.threads_per_job = MAX_NTOMP
-args.threads_per_job = max(1, args.threads_per_job)
+if args.threads_per_job is not None:
+  if args.threads_per_job > MAX_NTOMP:
+    print("--threads-per-job %d: at most %d OpenMP threads per simulation, so %d is used."
+          % (args.threads_per_job, MAX_NTOMP, MAX_NTOMP))
+    args.threads_per_job = MAX_NTOMP
+  args.threads_per_job = max(1, args.threads_per_job)
+# A single simulation's threads (GROSCORE_NT, --cpus-per-task), and the most any
+# simulation of a job of several (probe replicas, a ladder's ranks) is given.
+SINGLE_THREADS = args.threads_per_job or 1
+SIM_THREADS_MAX = args.threads_per_job or MAX_NTOMP
 
 RUN_CONFIG = "run_config.gs"
 DEFAULT_NUMRUNS = P.DEFAULT_REPEATS
@@ -175,8 +186,6 @@ REMEMBERED = [
    "which interface springs exist, so the bound leg and the ramp differ"),
   ("forcefield",   "forcefield",   str,   lambda v: "%s" % v, lambda: "amber19sb_opc3",
    "the force field, so the topology itself differs"),
-  ("temp",         "temp",         float, lambda v: "%g" % v, lambda: 310.0,
-   "the temperature RT is taken at, so pKD and every estimate move"),
   ("cutout",       "cutout",       lambda x: x == "1", lambda v: "1" if v else "0",
    lambda: True, "whether the interface is cut out, so the system differs"),
   ("ligand_param", "ligand_param", lambda x: x == "1", lambda v: "1" if v else "0",
@@ -210,26 +219,33 @@ if _to_write:
   write_run_config(**_to_write)
 NUMRUNS_REMEMBERED = "numruns" in REMEMBERED_FROM_CFG
 
-RT = P.R_GAS * args.temp            # kJ/mol
-LN10 = math.log(10.0)
-
-
-def check_ref_t():
-  """Warn if --temp disagrees with the temperature the mdps run at. --temp sets RT
-  for the scoring only; ref_t is fixed in the templates."""
+def mdp_temperature():
+  """ref_t of the first leg's mdp in settings/<forcefield>/, read as job_fe.run reads
+  it for make_boresch.py and fe_analysis.py: the first value, else 310 K with a
+  warning. pKD is taken at it, the temperature every estimate was made at."""
   mdp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                      "settings", args.forcefield, P.legs()[0]["mdp"])
   try:
     with open(mdp) as f:
       for line in f:
-        if line.strip().startswith("ref_t"):
+        if line.split("=")[0].strip().replace("_", "-") == "ref-t":
           vals = [float(v) for v in line.split("=")[1].split(";")[0].split()]
-          if any(abs(v - args.temp) > 0.5 for v in vals):
-            print("WARNING: --temp %.1f K but %s runs at ref_t = %s; every estimate is "
-                  "scored at the wrong kT." % (args.temp, mdp, " ".join("%g" % v for v in vals)))
-          return
+          if len(set(vals)) > 1:
+            print("WARNING: %s couples groups to different temperatures (%s); pKD is "
+                  "taken at %g K." % (mdp, " ".join("%g" % v for v in vals), vals[0]))
+          return vals[0]
   except (OSError, ValueError, IndexError):
     pass
+  print("WARNING: could not read ref_t from %s; pKD is taken at 310 K." % mdp)
+  return 310.0
+
+
+TEMP = mdp_temperature()
+if args.temp is not None:
+  print("--temp is no longer used: every estimate is made at ref_t of the mdps, %g K."
+        % TEMP)
+RT = P.R_GAS * TEMP                 # kJ/mol
+LN10 = math.log(10.0)
 
 
 def readstructparams(filepath):
@@ -675,6 +691,8 @@ def setup_and_submit(structids, structchains):
       f.write(template + "\n")
       f.write("#SBATCH --job-name=%s\n\n" % name)
       f.write("export GROSCORE_NUMCYCLES=%d\n" % args.numruns)
+      if args.threads_per_job is not None:
+        f.write("export GROSCORE_MAX_NTOMP=%d\n" % args.threads_per_job)
       f.write(body)
     sys.stdout.flush()
     ex = list(extra)
@@ -684,10 +702,10 @@ def setup_and_submit(structids, structchains):
 
   def setup_extra():
     # One task with --threads-per-job CPUs for each probe replica, which run side by side.
-    return ["--ntasks=1", "--cpus-per-task=%d" % (P.N_PROBES * args.threads_per_job)]
+    return ["--ntasks=1", "--cpus-per-task=%d" % (P.N_PROBES * SINGLE_THREADS)]
 
   def leg_extra(nstates):
-    ex = ["--ntasks=%d" % nstates, "--cpus-per-task=%d" % args.threads_per_job]
+    ex = ["--ntasks=%d" % nstates, "--cpus-per-task=%d" % SINGLE_THREADS]
     if args.leg_gpus:
       ex.append("--gres=gpu:%d" % args.leg_gpus)
     return ex
@@ -802,7 +820,8 @@ def setup_and_submit(structids, structchains):
              " ".join("%s %d" % (l.replace("unbind", ""), sizes[l]) for l in P.leg_names())))
 
   if args.run_local:
-    launch_local(local_jobs, args.ngpus, args.jobs_per_gpu, args.threads_per_job)
+    launch_local(local_jobs, args.ngpus, args.jobs_per_gpu, SINGLE_THREADS,
+                 ntomp_max=SIM_THREADS_MAX)
     print("")
     report_held(held)
     return
@@ -1045,7 +1064,7 @@ def score(structids):
       profiles.setdefault(sid, []).append(x["repeat"])
   with open("scores_fe.gs", "w") as f:
     f.write("# GroScore-FE absolute binding free energies, protocol %s (kJ/mol; pKD "
-            "dimensionless, T = %.1f K)\n" % (P.PROTOCOL_ID, args.temp))
+            "dimensionless, T = %.1f K)\n" % (P.PROTOCOL_ID, TEMP))
     f.write("# dGbind = -(dG_intro + dG_unbind + dG_release), MBAR per leg, dG_unbind the sum "
             "of the stage ladders dG_unbindA..I; dGbind_bar the same with the neighbour-BAR "
             "sums. CI: 95%, between repeats when there are two or more, else from the MBAR "
@@ -1151,7 +1170,6 @@ def main():
   print("#                               #")
   print("#################################")
   print("")
-  check_ref_t()
   structids, structchains = readstructparams(args.structparams)
   if not structids:
     print("Error: No valid structures found in %s" % args.structparams); sys.exit(1)

@@ -45,7 +45,13 @@ fi
 # given (GROSCORE_NT from the local runner, else SLURM_CPUS_PER_TASK), at most
 # MAX_NTOMP, as one thread-MPI rank. Where several run at once (the probe replicas,
 # the ranks of a ladder) they share the CPU threads the job may use, job_cpus below.
+# GROSCORE_MAX_NTOMP lowers the cap for every simulation of the job, never raises it:
+# groscore_fe.py --threads-per-job N sets it, through the local runner or the SLURM
+# script.
 MAX_NTOMP=4
+if [[ "${GROSCORE_MAX_NTOMP:-}" =~ ^[1-9][0-9]*$ ]] && (( GROSCORE_MAX_NTOMP < MAX_NTOMP )); then
+  MAX_NTOMP=$GROSCORE_MAX_NTOMP
+fi
 nt=${GROSCORE_NT:-${SLURM_CPUS_PER_TASK:-${SLURM_NTASKS:-4}}}
 [[ "$nt" =~ ^[1-9][0-9]*$ ]] || nt=1
 (( nt > MAX_NTOMP )) && nt=$MAX_NTOMP

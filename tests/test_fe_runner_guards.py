@@ -1098,6 +1098,18 @@ with tempfile.TemporaryDirectory() as tmp:
     r, nt, line, note = launch("unbindE", GROSCORE_JOB_THREADS="8", GROSCORE_HREMD_NTOMP="3")
     check("GROSCORE_HREMD_NTOMP=3 wins over the grant", r.returncode == 0 and nt == 3
           and "(GROSCORE_HREMD_NTOMP)" in note, (nt, note))
+    # groscore_fe.py --threads-per-job N: GROSCORE_MAX_NTOMP from the local runner or
+    # the SLURM script lowers the cap of 4 for every simulation, and never raises it.
+    r, nt, line, note = launch("unbindF", GROSCORE_JOB_THREADS="48", GROSCORE_MAX_NTOMP="2")
+    check("GROSCORE_MAX_NTOMP=2: 48 threads for %d ranks run -ntomp 2" % n["unbindF"],
+          r.returncode == 0 and nt == 2, (nt, note))
+    r, nt, line, note = launch("unbindG", SLURM_JOB_ID="13", SLURM_JOB_CPUS_PER_NODE="64",
+                               GROSCORE_MPIRUN="srun", GROSCORE_MAX_NTOMP="1")
+    check("  under SLURM, GROSCORE_MAX_NTOMP=1 on a 64-CPU allocation: -ntomp 1, srun -c 1",
+          r.returncode == 0 and nt == 1 and line.startswith("srun c=1 "), (nt, line, note))
+    r, nt, line, note = launch("unbindH", GROSCORE_JOB_THREADS="48", GROSCORE_MAX_NTOMP="9")
+    check("  GROSCORE_MAX_NTOMP=9 never raises the cap: -ntomp 4",
+          r.returncode == 0 and nt == 4, (nt, note))
 
     # -----------------------------------------------------------------------
     print("\n[14] the probe replicas run side by side, at most 4 OpenMP threads each")
@@ -1118,6 +1130,16 @@ with tempfile.TemporaryDirectory() as tmp:
     check("  each replica's output is in its own probe<rep>.out",
           all(os.path.isfile(os.path.join(s14, "probe%d.out" % k)) for k in range(1, P.N_PROBES + 1)),
           sorted(f for f in os.listdir(s14) if f.startswith("probe")))
+    s14c = sb.struct("S14c")
+    r = sb.job(s14c, ("--setup",), GROSCORE_JOB_THREADS="12", GROSCORE_NT="12",
+               GROSCORE_MAX_NTOMP="1")
+    g = sb.gmx()
+    npt = [l for l in g if l.startswith("mdrun") and "-deffnm npt_probe" in l]
+    em = [l for l in g if l.startswith("mdrun") and "-deffnm emin" in l]
+    check("GROSCORE_MAX_NTOMP=1 (--threads-per-job 1): each probe NPT and each "
+          "minimisation runs -ntomp 1",
+          r.returncode == 0 and len(npt) == P.N_PROBES and em
+          and all("-ntmpi 1 -ntomp 1 " in l for l in npt + em), (npt, em))
 
     s14b = sb.struct("S14b")
     sb.reset_logs()

@@ -66,9 +66,13 @@ check("groscore_fe.py declares a REMEMBERED table", m is not None)
 keys = re.findall(r'^\s*\("(\w+)",\s*"(\w+)"', m.group(1), re.M) if m else []
 have = {k for _, k in keys}
 print("     table holds: %s" % ", ".join(sorted(have)))
-for k in ("numruns", "sum_k", "sd_max", "forcefield", "temp", "cutout", "ligand_param"):
+for k in ("numruns", "sum_k", "sd_max", "forcefield", "cutout", "ligand_param"):
     check("%s is remembered" % k, k in have)
-for k in ("slurm", "ngpus", "array_throttle", "n_boot_bar", "rmsd_warn",
+# temp: fe-1.5 scored its works at --temp; every estimate is now made at the mdps'
+# ref_t, and the option is accepted and ignored. threads_per_job, jobs_per_gpu:
+# each submission uses its own.
+for k in ("slurm", "ngpus", "array_throttle", "n_boot_bar", "rmsd_warn", "temp",
+          "threads_per_job", "jobs_per_gpu",
           "structparams", "restart", "sequential", "run_local"):
     check("%s is NOT remembered (scheduling or reporting only)" % k, k not in have)
 
@@ -98,17 +102,13 @@ check("groscore_fe and make_boresch agree on the sd ceiling",
 print("\n[4] inherit silently, warn on a real change, stay quiet on the same value")
 for flag, first, other in (("--sum-k", "9000", "8000"),
                            ("--sd-max", "0.20", "0.30"),
-                           ("--temp", "300", "298"),
                            ("-ff", "charmm36", "gromos54a8")):
     d = fresh()
     run(d, flag, first)
-    key = {"--sum-k": "sum_k", "--sd-max": "sd_max", "--temp": "temp",
-           "-ff": "forcefield"}[flag]
+    key = {"--sum-k": "sum_k", "--sd-max": "sd_max", "-ff": "forcefield"}[flag]
     got = cfg(d).get(key)
     check("%s %s is recorded" % (flag, first), got is not None, str(cfg(d)))
-    # Look for THIS warning specifically. Any "WARNING" is too broad: --temp also
-    # trips check_ref_t, which fires because 300 K disagrees with the mdps' ref_t
-    # and is a different and entirely correct complaint.
+    # Look for THIS warning specifically: any "WARNING" is too broad.
     MARK = "this directory was set up with"
     r = run(d)
     check("%s survives an invocation with no flag" % flag,
@@ -144,6 +144,15 @@ check("-n 4 after -n 3: numruns 4 recorded", cfg(d).get("numruns") == "4", str(c
 check("  saying the target moved, without the not-comparable warning",
       "Repeat target 3 in run_config.gs, now 4; recorded." in said
       and "this directory was set up with" not in said, said[-300:])
+shutil.rmtree(d, ignore_errors=True)
+
+print("\n[4c] --temp is accepted and ignored: pKD is taken at the mdps' ref_t")
+d = fresh()
+r = run(d, "--temp", "300")
+said = r.stdout + r.stderr
+check("--temp 300 runs, says it is no longer used, and records nothing",
+      r.returncode == 0 and "--temp is no longer used" in said and "temp" not in cfg(d),
+      said[-300:])
 shutil.rmtree(d, ignore_errors=True)
 
 print("\n[5] booleans can express 'unset', so a remembered false is honoured")

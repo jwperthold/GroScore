@@ -263,6 +263,18 @@ check("--leg-gpus 2: every leg asks for two GPUs, nothing else does",
       all("--gres=gpu:2 " in c for c in calls if "/leg_" in c)
       and not any("--gres" in c for c in calls if "/leg_" not in c)
       and len([c for c in calls if "/leg_" in c]) == 2 * len(LEGS), calls)
+check("  without --threads-per-job no script caps the threads (no GROSCORE_MAX_NTOMP)",
+      "GROSCORE_MAX_NTOMP" not in legsc, legsc[-300:])
+p, calls = gs(run, "--restart", "--threads-per-job", "2")
+legsc = open(os.path.join(run, "slurm_fe", "leg_FRESH_r2_%s.run" % LAST)).read()
+check("--restart --threads-per-job 2: 2 CPUs per leg rank and per probe replica",
+      all("--cpus-per-task=2 " in c for c in calls if "/leg_" in c)
+      and call_of(calls, "setup_FRESH.run") == "--parsable --ntasks=1 --cpus-per-task=%d "
+      "slurm_fe/setup_FRESH.run" % (2 * P.N_PROBES), calls)
+check("  and every script exports GROSCORE_MAX_NTOMP=2, the cap of its simulations",
+      calls and all("export GROSCORE_MAX_NTOMP=2\n" in
+                    open(os.path.join(run, "slurm_fe", sc)).read() for sc in scripts(calls)),
+      legsc[-300:])
 
 print("\n[2] a directory that predates v1.5 is refused and left untouched")
 for label, argv, keep_map in (("--restart", ["--restart", "-n", "4"], True),
@@ -465,6 +477,27 @@ check("--run-local --sequential: one local job carrying GROSCORE_NUMCYCLES=4, ev
       jl and len(jl[0]) == 1 and jl[0][0].get("env", {}).get("GROSCORE_NUMCYCLES") == "4"
       and jl[0][0].get("gpu_all") is True and jl[0][0].get("argv") == ["./job.run"],
       (jl, p.stderr[-300:]))
+# What the local runner is handed for the threads: a single simulation's (GROSCORE_NT)
+# and the cap per simulation of a leg or setup, the latter --threads-per-job when
+# given (a --restart with it must take it), else 4.
+for extra, want in (([], (1, 4)), (["--threads-per-job", "1"], (1, 1)),
+                    (["--threads-per-job", "3"], (3, 3)), (["--threads-per-job", "8"], (4, 4))):
+    put(os.path.join(work, "thr_local_driver.py"),
+        "import json, sys\n"
+        "sys.argv = ['groscore_fe.py', '--restart', '--run-local', '--ngpus', '1'] + %r\n"
+        "sys.path.insert(0, %r)\n"
+        "import groscore_fe as G\n"
+        "got = []\n"
+        "G.launch_local = lambda jobs, ngpus, jpg, threads, **k: got.append("
+        "(threads, k.get('ntomp_max'))) or True\n"
+        "G.setup_and_submit(['A'], ['B'])\n"
+        "print('THREADS ' + json.dumps(got))\n" % (extra, REPO))
+    p = subprocess.run([sys.executable, os.path.join(work, "thr_local_driver.py")], cwd=runl,
+                       capture_output=True, text=True, timeout=600)
+    got = [json.loads(l[8:]) for l in p.stdout.splitlines() if l.startswith("THREADS ")]
+    check("--run-local %s: GROSCORE_NT %d, at most %d per simulation"
+          % (" ".join(extra) or "without --threads-per-job", want[0], want[1]),
+          got == [[list(want)]], (got, p.stdout[-300:], p.stderr[-300:]))
 
 print("\n[7] setup_is_complete")
 scratch = os.path.join(work, "inproc")

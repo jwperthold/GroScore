@@ -17,6 +17,9 @@ real runner on job lists of jobs that record when they start and end:
       of the free threads, less one per rank of the jobs ready beside it that fit
       the slots left over; a leg waits for one free thread per rank while anything
       runs, and one with more ranks than threads runs alone, oversubscribing.
+  [6] groscore_fe.py --threads-per-job N ("ntomp_max": N in the job file) caps the
+      grant at N per rank, and every job is told the cap (GROSCORE_MAX_NTOMP);
+      launch_local writes it into the job file, 4 when not given.
 
 Run:  python3 tests/test_local_runner_slots.py
 """
@@ -36,13 +39,13 @@ def check(name, ok, detail=""):
 
 JOB = """#!/bin/bash
 echo "start $1 $(date +%s.%N)" >> ../events.txt
-echo "env $1 ${GROSCORE_GPU_IDS:-none} ${GROSCORE_JOB_THREADS:-none}" >> ../events.txt
+echo "env $1 ${GROSCORE_GPU_IDS:-none} ${GROSCORE_JOB_THREADS:-none} ${GROSCORE_MAX_NTOMP:-none}" >> ../events.txt
 sleep $2
 echo "end $1 $(date +%s.%N)" >> ../events.txt
 """
 
 
-def run_jobs(run, jobs, slots, ngpus=1, threads=1, cpus=64):
+def run_jobs(run, jobs, slots, ngpus=1, threads=1, cpus=64, ntomp_max=None):
     os.makedirs(run)
     os.makedirs(os.path.join(run, "S"))
     with open(os.path.join(run, "S", "job.sh"), "w") as f:
@@ -52,6 +55,8 @@ def run_jobs(run, jobs, slots, ngpus=1, threads=1, cpus=64):
             "jobs": [dict({"dir": "S", "argv": ["./job.sh", j["name"], str(j.get("t", 0.4))],
                            "log": "job_local.out"}, **{k: v for k, v in j.items() if k != "t"})
                      for j in jobs]}
+    if ntomp_max is not None:
+        spec["ntomp_max"] = ntomp_max
     with open(os.path.join(run, "local_jobs.json"), "w") as f:
         json.dump(spec, f)
     p = subprocess.run([sys.executable, RUNNER, os.path.join(run, "local_jobs.json")], cwd=run,
@@ -103,7 +108,7 @@ try:
     print("\n[3] gpu_all")
     jobs = [{"name": "leg", "slots": 2, "gpu_all": True}, {"name": "plain"}]
     p, ev = run_jobs(os.path.join(work, "three"), jobs, slots=4, ngpus=3, threads=2)
-    env = {e[1]: e[2:] for e in ev if e[0] == "env"}
+    env = {e[1]: e[2:4] for e in ev if e[0] == "env"}
     check("the gpu_all job sees GPUs 0,1,2 and is granted 8 CPU threads (4 per rank)",
           env.get("leg") == ["0,1,2", "8"], env)
     check("  an ordinary job sees neither", env.get("plain") == ["none", "none"], env)
@@ -170,6 +175,46 @@ try:
           grants(ev).get("big") == "4" and set(iv) == {"p1", "big", "p2"}
           and not overlap(iv, "big", "p1") and not overlap(iv, "big", "p2"), (grants(ev), iv))
     check("  the runner exited 0", p.returncode == 0, p.stderr[-300:])
+
+    print("\n[6] --threads-per-job caps the threads per rank")
+
+    def caps(ev):
+        return {e[1]: e[4] for e in ev if e[0] == "env"}
+
+    p, ev = run_jobs(os.path.join(work, "six_a"),
+                     [{"name": "leg6", "slots": 6, "gpu_all": True}, {"name": "single"}],
+                     slots=8, cpus=24, ntomp_max=1)
+    check("a 6-rank leg on 24 threads with ntomp_max 1 is granted 6 (1 per rank)",
+          grants(ev).get("leg6") == "6", grants(ev))
+    check("  and the leg and a single job both get GROSCORE_MAX_NTOMP=1",
+          caps(ev) == {"leg6": "1", "single": "1"}, caps(ev))
+    p, ev = run_jobs(os.path.join(work, "six_b"), [{"name": "leg6", "slots": 6, "gpu_all": True}],
+                     slots=8, cpus=24, ntomp_max=2)
+    check("  with ntomp_max 2 it is granted 12 (2 per rank)",
+          grants(ev).get("leg6") == "12", grants(ev))
+    p, ev = run_jobs(os.path.join(work, "six_c"), [{"name": "leg6", "slots": 6, "gpu_all": True}],
+                     slots=8, cpus=24, ntomp_max=9)
+    check("  ntomp_max above 4 is held at 4 (granted 24, told 4)",
+          grants(ev).get("leg6") == "24" and caps(ev).get("leg6") == "4", (grants(ev), caps(ev)))
+    p, ev = run_jobs(os.path.join(work, "six_d"), [{"name": "leg6", "slots": 6, "gpu_all": True}],
+                     slots=8, cpus=24)
+    check("  a job file without ntomp_max (an older one) caps at 4",
+          grants(ev).get("leg6") == "24" and caps(ev).get("leg6") == "4", (grants(ev), caps(ev)))
+    for given, want in ((None, 4), (2, 2)):
+        run = os.path.join(work, "six_launch_%s" % given)
+        os.makedirs(run)
+        LR.subprocess.Popen = lambda *a, **k: type("P", (), {"pid": 0})()
+        LR.detected_gpus = lambda: 1
+        try:
+            kw = {} if given is None else {"ntomp_max": given}
+            LR.launch_local([{"name": "leg", "dir": "S", "argv": ["true"], "slots": 5,
+                              "gpu_all": True}], 1, 8, 1, rundir=run, **kw)
+        finally:
+            LR.subprocess.Popen = real_popen
+            LR.detected_gpus = real_gpus
+        spec = json.load(open(os.path.join(run, "local_jobs.json")))
+        check("launch_local with ntomp_max %s writes ntomp_max %d" % (given, want),
+              spec.get("ntomp_max") == want, spec.get("ntomp_max"))
 finally:
     shutil.rmtree(work, ignore_errors=True)
 

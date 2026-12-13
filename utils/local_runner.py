@@ -32,15 +32,18 @@
 #     runner keeps a budget of the machine's CPU threads (those this process may
 #     run on; "cpu_threads" in the job file overrides). Every other job counts its
 #     "threads" against it. A job of n simulations is granted as many of the free
-#     threads as it can use, at most MAX_NTOMP per simulation, less one thread per
+#     threads as it can use, at most "ntomp_max" per simulation (MAX_NTOMP unless
+#     the job file says fewer: groscore_fe.py --threads-per-job), less one thread per
 #     simulation of each job that is ready now and would fit into the slots left
 #     over, so the first one does not take the threads its neighbours need. The
 #     grant goes to the job as GROSCORE_JOB_THREADS, and job_fe.run gives each
-#     simulation the largest share of it up to MAX_NTOMP OpenMP threads, at least
-#     1. Such a job starts only when at least one thread per simulation is free,
-#     unless nothing else runs: only a job with more simulations than the CPU has
-#     threads oversubscribes it, at one thread each. Other jobs are counted but
-#     never held back by the budget, so the classic engine runs as before.
+#     simulation the largest share of it up to that cap, at least 1. Every job
+#     gets the cap as GROSCORE_MAX_NTOMP, which job_fe.run applies to its single
+#     simulations too. Such a job starts only when at least one thread per
+#     simulation is free, unless nothing else runs: only a job with more
+#     simulations than the CPU has threads oversubscribes it, at one thread each.
+#     Other jobs are counted but never held back by the budget, so the classic
+#     engine runs as before.
 
 import argparse, glob, json, os, shutil, signal, subprocess, sys, tarfile, threading, time
 
@@ -90,12 +93,16 @@ def runner_pid(rundir="."):
 
 #------------------------------------------------------
 
-def launch_local(jobs, ngpus, jobs_per_gpu, threads_per_job, rundir="."):
+def launch_local(jobs, ngpus, jobs_per_gpu, threads_per_job, rundir=".", ntomp_max=MAX_NTOMP):
   """Write the job list and start a detached runner for it.
 
   jobs: list of dicts as documented in Job.__init__.
+  threads_per_job: the threads of a job of one simulation (GROSCORE_NT).
+  ntomp_max: the most OpenMP threads any simulation is given, 1 to MAX_NTOMP; a job
+    of several ("gpu_all") is granted at most this many per simulation.
   Returns True if a runner was started.
   """
+  ntomp_max = max(1, min(MAX_NTOMP, int(ntomp_max)))
   if not jobs:
     print("No jobs to run locally.")
     return False
@@ -120,7 +127,8 @@ def launch_local(jobs, ngpus, jobs_per_gpu, threads_per_job, rundir="."):
           % slots)
     print("         system in memory; lower --jobs-per-gpu if the machine swaps.")
 
-  spec = {"ngpus": ngpus, "slots": slots, "threads": threads_per_job, "jobs": jobs}
+  spec = {"ngpus": ngpus, "slots": slots, "threads": threads_per_job,
+          "ntomp_max": ntomp_max, "jobs": jobs}
   job_path = os.path.join(rundir, JOB_FILE)
   with open(job_path, "w") as f:
     json.dump(spec, f, indent=1)
@@ -144,7 +152,7 @@ def launch_local(jobs, ngpus, jobs_per_gpu, threads_per_job, rundir="."):
   print("Started local runner (pid %d): %d job(s) over %d GPU(s), %d concurrent, "
         "%d thread(s) each%s." % (proc.pid, len(jobs), ngpus, slots, threads_per_job,
                                   ", legs and setups sharing the %d CPU threads (at most %d per simulation)"
-                                  % (cpu_threads(), MAX_NTOMP) if legs else ""))
+                                  % (cpu_threads(), ntomp_max) if legs else ""))
   print("Progress: %s and %s" % (LOG_FILE, STATUS_FILE))
   return True
 
@@ -248,6 +256,9 @@ class Runner:
     self.ngpus   = max(1, int(spec.get("ngpus", 1)))
     self.slots   = max(1, int(spec.get("slots", 1)))
     self.threads = max(1, int(spec.get("threads", 1)))
+    # OpenMP threads per simulation, at most: what a job of several is granted per
+    # simulation, and GROSCORE_MAX_NTOMP for job_fe.run.
+    self.ntomp_max = max(1, min(MAX_NTOMP, int(spec.get("ntomp_max") or MAX_NTOMP)))
     self.cpus    = max(1, int(spec.get("cpu_threads") or cpu_threads()))
     self.tused   = 0                          # CPU threads granted to running jobs
     self.rundir  = rundir
@@ -314,7 +325,7 @@ class Runner:
     if free < n:                  # nothing else runs (_fits): more ranks than threads
       return max(1, free)
     keep = self._ready_need(self.slots - self.used - min(n, self.slots))
-    return min(MAX_NTOMP * n, max(n, free - keep))
+    return min(self.ntomp_max * n, max(n, free - keep))
 
   def _next_runnable(self):
     """First pending job whose dependencies have all finished and whose slots are
@@ -391,6 +402,7 @@ class Runner:
     env = dict(os.environ)
     env["GROSCORE_GPU_ID"] = str(gpu)      # -> gmx mdrun -gpu_id in job.run
     env["GROSCORE_NT"]     = str(self.threads)
+    env["GROSCORE_MAX_NTOMP"] = str(self.ntomp_max)
     if job.gpu_all:
       # Every GPU of the run, for the ranks of a replica-exchange leg to spread over.
       env["GROSCORE_GPU_IDS"] = ",".join(str(g) for g in range(self.ngpus))
@@ -492,6 +504,7 @@ class Runner:
               "gpus\t%d\n"
               "slots\t%d\n"
               "threads\t%d\n"
+              "ntomp_max\t%d\n"
               "cpu_threads\t%d\n"
               "cpu_threads_used\t%d\n"
               "total\t%d\n"
@@ -502,7 +515,8 @@ class Runner:
               "pending\t%d\n"
               % (os.getpid(), time.strftime("%Y-%m-%d %H:%M:%S",
                                             time.localtime(self.started)),
-                 self.ngpus, self.slots, self.threads, self.cpus, self.tused, len(self.jobs),
+                 self.ngpus, self.slots, self.threads, self.ntomp_max, self.cpus,
+                 self.tused, len(self.jobs),
                  counts["done"], counts["failed"], counts["skipped"],
                  counts["running"], counts["pending"]))
     # Written through a private temp file so a reader never sees a half-written
@@ -538,9 +552,9 @@ class Runner:
     signal.signal(signal.SIGTERM, self.shutdown)
     signal.signal(signal.SIGINT, self.shutdown)
     self.say("GroScore local runner: %d job(s), %d slot(s) over %d GPU(s), "
-             "%d thread(s) per job, %d CPU thread(s) in all." % (len(self.jobs), self.slots,
-                                                                 self.ngpus, self.threads,
-                                                                 self.cpus))
+             "%d thread(s) per job, at most %d per simulation, %d CPU thread(s) in all."
+             % (len(self.jobs), self.slots, self.ngpus, self.threads, self.ntomp_max,
+                self.cpus))
     self._write_status()
 
     workers = [threading.Thread(target=self._worker, args=(k,), daemon=True)

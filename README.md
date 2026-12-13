@@ -469,7 +469,7 @@ python3 /path/to/GroScore/groscore_fe.py -ff amber19sb_opc3
 through every leg on one setup, each from its own NVT/NPT equilibration and its own
 seeding. With two or more, the interval of dG_bind is the t-interval of the
 repeats; with one, it is the MBAR standard errors of the legs in quadrature. At the
-first invocation `groscore_fe.py` records `-n`, `-ff`, `--temp`,
+first invocation `groscore_fe.py` records `-n`, `-ff`,
 `--cutout`/`--no-cutout`, `--ligand-param`/`--no-ligand-param`, `--sum-k` and
 `--sd-max` in `run_config.gs`, and every later invocation in the directory takes
 them from there. Per structure it submits a setup job (`job_fe.run --setup`: stage
@@ -480,9 +480,15 @@ ramp stage in turn, whose frames start that stage's states) and one job per leg
 SLURM for one task per lambda state, a setup job for one task with
 `--threads-per-job` CPUs per probe replica; `--leg-gpus N` sets a leg's GPUs. With
 `--run-local` a leg occupies one slot per state and a setup one per probe replica,
-and both see every GPU. No simulation runs more than 4 OpenMP threads:
-`--threads-per-job` (at most 4) sets those of a single one, while the probe replicas
-and a leg's ranks share the CPU threads they may use, at most 4 each.
+and both see every GPU. No simulation runs more than 4 OpenMP threads. Without
+`--threads-per-job` a single simulation runs 1, and the probe replicas and a leg's
+ranks share the CPU threads they may use, at most 4 each; `--threads-per-job N` (at
+most 4) gives every simulation at most N, singles, probe replicas and ranks alike
+(`GROSCORE_MAX_NTOMP`, which the local runner and the SLURM scripts pass on). It is
+not remembered: a `--restart` uses the value it is given, so
+`--restart --run-local --ngpus 1 --threads-per-job 1` runs the remaining legs at one
+thread per rank. The temperature is `ref_t` of the mdps, at which every estimate
+and pKD are made; `--temp` of fe-1.5 is accepted and has no effect.
 
 **MPI GROMACS.** A ladder runs as one MPI job, which thread-MPI cannot do: the legs
 need an MPI build of GROMACS (`GROSCORE_GMX_MPI`, default `gmx_mpi`) and its
@@ -490,7 +496,7 @@ launcher (`GROSCORE_MPIRUN`, default `srun` under SLURM and `mpirun` otherwise,
 called with `-n <states>`). Setup and preparation use `gmx` as before. Both must
 be builds with merge request 6572.
 Each rank runs as many OpenMP threads as the CPU threads the leg may use allow, at
-most 4 and at least 1: with `--run-local` the runner grants a leg the machine's free
+most 4 (or `--threads-per-job`) and at least 1: with `--run-local` the runner grants a leg the machine's free
 threads (less one per rank of each job ready to run beside it), under SLURM the job's
 allocation counts (srun gets `-c` to match), and a leg started by hand uses every
 thread of the machine. Only a ladder with more ranks than threads oversubscribes the
