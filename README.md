@@ -551,12 +551,17 @@ above; the setup adds about 4.5 h on two nodes and 3 h on more, its probe replic
 | Nodes (A40s) | Preparation and ladders | Node-hours with the setup |
 |---|---|---|
 | 2 (4) | 28 to 36 h | 65 to 80 |
+| 3 (6) | 18 to 26.5 h | 60 to 90 |
 | 4 (8) | 16.5 to 18 h | 80 to 85 |
+| 5 (10) | 12 to 16.5 h | 75 to 95 |
 | 6 (12) | 11.5 to 12.5 h | about 90 |
 | 8 (16) | 11 to 11.5 h | 110 to 120 |
 | 12 (24) | about 6.7 h | about 115 |
 
-The range is the bound ladder, 6 to 32 states beside the stages' 60. Two nodes cost
+The range is the bound ladder, 6 to 32 states beside the stages' 60. On three and
+five nodes it is wide: three finish in 18 h with a bound ladder of 8 states but need
+22.5 h from 16 on, five finish in about 12 h up to 16 states and need 16.5 h from 24
+on, when the bound ladder no longer fits beside the stages. Two nodes cost
 the fewest node-hours; six finish within a day for about the same. Both templates
 point the job at the GROMACS build with merge request 6572 through
 `GROSCORE_GMXRC` (a `GMXRC.bash` that `job_fe.run` and `job.run` source before
