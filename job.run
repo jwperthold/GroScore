@@ -39,6 +39,27 @@ if ! python3 -c 'import numpy, scipy, openmm, pdbfixer' >/dev/null 2>&1; then
   exit 1
 fi
 
+# ---- GROMACS ENVIRONMENT (the same text in job.run and job_fe.run) ----
+#
+# GROSCORE_GMXRC names a GMXRC.bash (or GMXRC) that the job sources before its first
+# gmx call, so which GROMACS it runs does not depend on the shell that submitted it
+# either: on VSC-5 ~/.bashrc puts a stock GROMACS first on PATH, while GroScore-FE
+# needs a build that reads pull-coordN-initB, and gmx_mpi of the same build for the
+# ladders. The GroScore-FE templates for VSC-5 set it (slurm/vsc5_fe_a40x4.sh, an
+# #SBATCH --export line). GMXRC replaces an earlier GROMACS on PATH and
+# LD_LIBRARY_PATH rather than adding to it. Unset, the GROMACS on PATH is used.
+if [[ -n "${GROSCORE_GMXRC:-}" ]]; then
+  if [[ ! -r "$GROSCORE_GMXRC" ]]; then
+    echo "[ERROR] GROSCORE_GMXRC=$GROSCORE_GMXRC cannot be read." >&2
+    exit 1
+  fi
+  source "$GROSCORE_GMXRC"
+  if ! command -v gmx >/dev/null 2>&1; then
+    echo "[ERROR] no gmx on PATH after sourcing GROSCORE_GMXRC=$GROSCORE_GMXRC." >&2
+    exit 1
+  fi
+fi
+
 nt=${GROSCORE_NT:-${SLURM_CPUS_PER_TASK:-${SLURM_NTASKS:-4}}}
 
 # Local multi-GPU mode (groscore.py --run-local): utils/local_runner.py runs many

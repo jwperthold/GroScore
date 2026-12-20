@@ -39,6 +39,27 @@ if ! python3 -c 'import numpy, scipy, openmm, pdbfixer' >/dev/null 2>&1; then
   exit 1
 fi
 
+# ---- GROMACS ENVIRONMENT (the same text in job.run and job_fe.run) ----
+#
+# GROSCORE_GMXRC names a GMXRC.bash (or GMXRC) that the job sources before its first
+# gmx call, so which GROMACS it runs does not depend on the shell that submitted it
+# either: on VSC-5 ~/.bashrc puts a stock GROMACS first on PATH, while GroScore-FE
+# needs a build that reads pull-coordN-initB, and gmx_mpi of the same build for the
+# ladders. The GroScore-FE templates for VSC-5 set it (slurm/vsc5_fe_a40x4.sh, an
+# #SBATCH --export line). GMXRC replaces an earlier GROMACS on PATH and
+# LD_LIBRARY_PATH rather than adding to it. Unset, the GROMACS on PATH is used.
+if [[ -n "${GROSCORE_GMXRC:-}" ]]; then
+  if [[ ! -r "$GROSCORE_GMXRC" ]]; then
+    echo "[ERROR] GROSCORE_GMXRC=$GROSCORE_GMXRC cannot be read." >&2
+    exit 1
+  fi
+  source "$GROSCORE_GMXRC"
+  if ! command -v gmx >/dev/null 2>&1; then
+    echo "[ERROR] no gmx on PATH after sourcing GROSCORE_GMXRC=$GROSCORE_GMXRC." >&2
+    exit 1
+  fi
+fi
+
 # OPENMP THREADS. No simulation of this script runs more than MAX_NTOMP OpenMP
 # threads per rank (USER 2026-12-01). A single mdrun (the minimisations, a
 # preparation's NVT, NPT and seeding pulls) runs nt of them: the threads the job was
@@ -94,10 +115,15 @@ job_cpus_source() {
   else echo "this machine has"
   fi
 }
+#
+# fit_ntomp N GRAIN counts c threads as ceil(c / GRAIN) * GRAIN: the CPUs SLURM gives
+# a task of c threads where it gives whole cores (SLURM_CPU_GRAIN below). GRAIN 1, the
+# default, is the plain count.
 fit_ntomp() {
   local c
-  c=$(awk -v n="$1" -v cap=$MAX_NTOMP '
-    {for (c = cap; c > 1; c--) {s = 0; for (i = 1; i <= NF; i++) s += int($i / c)
+  c=$(awk -v n="$1" -v cap=$MAX_NTOMP -v g="${2:-1}" '
+    {for (c = cap; c > 1; c--) {u = int((c + g - 1) / g) * g; s = 0
+                                for (i = 1; i <= NF; i++) s += int($i / u)
                                 if (s >= n) {print c; exit}}
      print 1; exit}')
   [[ "$c" =~ ^[1-9][0-9]*$ ]] || c=1
@@ -106,6 +132,112 @@ fit_ntomp() {
 # The log line of such a group: ntomp_note N C CPUS -> "C OpenMP thread(s) each, ..."
 ntomp_note() {
   echo "$2 OpenMP thread(s) each, $(($1 * $2)) for $1 simulation(s) of the $3 CPU thread(s) $(job_cpus_source)$( (( $1 * $2 > $3 )) && echo "; more simulations than threads, so the CPU is oversubscribed")"
+}
+
+# SLURM: WHOLE CORES. Where SLURM gives every task whole cores (SelectTypeParameters
+# CR_ONE_TASK_PER_CORE, as on VSC-5), a task of c CPUs takes ceil(c / ThreadsPerCore)
+# cores: on two-way SMT -c 3 holds 4 CPUs, so 9 ranks of 3 threads need 18 of an A40
+# node's 16 cores and srun refuses the step (measured on VSC-5, 2026-12-19, where
+# -c 3 also bound two ranks of one node to the same cores). SLURM_CPU_GRAIN is then
+# the node's ThreadsPerCore, and a ladder's ranks are fitted in whole cores
+# (fit_ntomp N $SLURM_CPU_GRAIN, ladder_layout): 1, 2 or 4 threads there, never 3.
+# 1 everywhere else, and under --run-local, whose threads are granted unbound.
+SLURM_CPU_GRAIN=1
+if [[ -n "${SLURM_JOB_ID:-}" && ! "${GROSCORE_JOB_THREADS:-}" =~ ^[1-9][0-9]*$ ]] \
+   && command -v scontrol >/dev/null 2>&1 \
+   && scontrol show config 2>/dev/null | grep -q '^SelectTypeParameters.*CR_ONE_TASK_PER_CORE'; then
+  _tpc=$(scontrol show node "${SLURMD_NODENAME:-$(hostname -s)}" 2>/dev/null \
+           | grep -o 'ThreadsPerCore=[0-9]*' | cut -d= -f2)
+  [[ "$_tpc" =~ ^[1-9][0-9]*$ ]] && SLURM_CPU_GRAIN=$_tpc
+  unset _tpc
+fi
+
+# SEVERAL NODES, MANY GPUS. One structure's whole workflow can run in one SLURM
+# allocation of several GPU nodes (groscore_fe.py --sequential with a template that
+# sizes the allocation itself, such as slurm/vsc5_fe_a40x4.sh: two A40 nodes, four
+# GPUs). This script runs on the allocation's first node (SLURMD_NODENAME), and so do
+# stage 0, the preparation's single runs, every grompp and every analysis. The
+# simulations that run side by side use the rest:
+#   probe replicas  each on one GPU of the allocation in turn (probe_slots), on
+#                   another node as a one-task step there (srun --overlap)
+#   a ladder        its ranks spread evenly over min(nodes, states) nodes, a block of
+#                   neighbouring states on each (ladder_layout), and mdrun spreads
+#                   each node's ranks over that node's GPUs
+# With five probe replicas and ladders of 3 to 32 states, four or five GPUs are
+# busy in every phase but the preparation. SLURM_NODES is empty outside SLURM and
+# under --run-local, which places its jobs itself.
+SLURM_NODES=()
+if [[ -n "${SLURM_JOB_ID:-}" && -n "${SLURM_JOB_NODELIST:-}" \
+      && ! "${GROSCORE_JOB_THREADS:-}" =~ ^[1-9][0-9]*$ ]] && command -v scontrol >/dev/null 2>&1; then
+  SLURM_NODES=($(scontrol show hostnames "$SLURM_JOB_NODELIST" 2>/dev/null))
+fi
+# The GPUs the job sees on this node (SLURM sets CUDA_VISIBLE_DEVICES for its GRES);
+# the nodes of one allocation are taken to hold as many each.
+slurm_node_gpus() {
+  local ids=()
+  [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]] && IFS=, read -r -a ids <<< "$CUDA_VISIBLE_DEVICES"
+  echo ${#ids[@]}
+}
+# node_cpus NODE: the CPUs the job holds on NODE (its entry of job_cpus).
+node_cpus() {
+  local i cpus=()
+  read -r -a cpus <<< "$(job_cpus)"
+  for i in "${!SLURM_NODES[@]}"; do
+    [[ "${SLURM_NODES[$i]}" == "$1" ]] && { echo "${cpus[$i]:-1}"; return 0; }
+  done
+  echo "${cpus[0]:-1}"
+}
+# probe_slots N: where each of N probe replicas runs, under SLURM, in an allocation of
+# more than one node or GPU: PROBE_NODE[i], PROBE_GPU[i] (mdrun -gpu_id, counted in the
+# GPUs the job sees on that node) and PROBE_THREADS[i] for replica i+1. The replicas
+# take the GPUs node by node in turn (two nodes of two GPUs: n1/0, n2/0, n1/1, n2/1,
+# n1/0), and those on one node share its CPUs at up to MAX_NTOMP each. Returns 1 with
+# the arrays empty otherwise: one node with at most one GPU runs them as before.
+PROBE_NODE=(); PROBE_GPU=(); PROBE_THREADS=()
+probe_slots() {
+  local n=$1 nn=${#SLURM_NODES[@]} ng i k c cpus=() cnt=()
+  PROBE_NODE=(); PROBE_GPU=(); PROBE_THREADS=()
+  (( nn > 0 )) || return 1
+  ng=$(slurm_node_gpus)
+  (( nn > 1 || ng > 1 )) || return 1
+  read -r -a cpus <<< "$(job_cpus)"
+  for ((i = 0; i < n; i++)); do
+    k=$(( i % nn ))
+    PROBE_NODE+=("${SLURM_NODES[$k]}")
+    if (( ng > 0 )); then PROBE_GPU+=($(( (i / nn) % ng ))); else PROBE_GPU+=(""); fi
+    cnt[$k]=$(( ${cnt[$k]:-0} + 1 ))
+  done
+  for ((i = 0; i < n; i++)); do
+    k=$(( i % nn ))
+    c=$(( ${cpus[$k]:-1} / ${cnt[$k]} ))
+    (( c > MAX_NTOMP )) && c=$MAX_NTOMP
+    (( c < 1 )) && c=1
+    PROBE_THREADS+=($c)
+  done
+  return 0
+}
+# ladder_layout NS: "K C" when a ladder of NS ranks is to be spread over the nodes of
+# a SLURM allocation of more than one node: K = min(nodes, NS) nodes (srun --nodes=K,
+# which puts ceil(NS / K) or one fewer neighbouring states on each), at C OpenMP
+# threads per rank, the most (at most MAX_NTOMP) at which ceil(NS / K) ranks fit, in
+# whole cores (SLURM_CPU_GRAIN), into the CPUs the job holds on each of those nodes.
+# Nothing for one node, or when that does not fit even at one thread (an allocation
+# SLURM shaped for this ladder itself, such as 16 + 2 tasks of a leg job, whose srun
+# then follows that shape as before).
+ladder_layout() {
+  local ns=$1 nn=${#SLURM_NODES[@]} k ppn min c u
+  (( nn > 1 && ns > 1 )) || return 0
+  k=$(( ns < nn ? ns : nn ))
+  ppn=$(( (ns + k - 1) / k ))
+  min=$(job_cpus | awk -v k=$k '{m = $1; for (i = 2; i <= k && i <= NF; i++) if ($i < m) m = $i; print m + 0}')
+  for ((c = MAX_NTOMP; c >= 1; c--)); do
+    u=$(( (c + SLURM_CPU_GRAIN - 1) / SLURM_CPU_GRAIN * SLURM_CPU_GRAIN ))
+    if (( ppn * u <= min )); then
+      echo "$k $c"
+      return 0
+    fi
+  done
+  return 0
 }
 
 # Execution mode. groscore_fe.py submits the setup and, per repeat, a preparation
@@ -119,11 +251,13 @@ ntomp_note() {
 #                  NPT from emin_solv.gro with new velocities, then the seeding: a
 #                  short run at lambda = 0 of ramp stage A and one seeding pull per
 #                  stage, A to I, each continuing the last. Waits for setup.done.
-#                  Writes fe_r<R>/prep.done.
+#                  Writes fe_r<R>/npt.done after the NPT and fe_r<R>/prep.done at
+#                  the end.
 #   --leg NAME R   leg NAME (bound, or unbindA .. unbindI, one per ramp stage) of
 #                  repeat R: every lambda state as one rank of mdrun -multidir
 #                  -replex, then utils/fe_analysis.py into
-#                  ../results_fe.d/<ID>_r<R>_<NAME>.gs. Waits for fe_r<R>/prep.done.
+#                  ../results_fe.d/<ID>_r<R>_<NAME>.gs. Waits for fe_r<R>/prep.done;
+#                  the bound leg for fe_r<R>/npt.done (mark_npt).
 #                  Writes fe_r<R>/<NAME>.done; the task that completes the last leg of
 #                  the last repeat archives the structure.
 #   --archive      archive a structure whose legs are all done but which is still a
@@ -273,6 +407,11 @@ archive_abort() {
 # ---- end of the task banner and archive notes both runners share ----
 
 task_banner start "job_fe.run ${MODE}${LEG_ARG:+ $LEG_ARG}${REPEAT_ARG:+ $REPEAT_ARG} in $PWD"
+if [[ ${#SLURM_NODES[@]} -gt 1 ]]; then
+  echo "  SLURM allocation of ${#SLURM_NODES[@]} nodes (${SLURM_NODES[*]}), this one ${SLURMD_NODENAME:-?};" \
+       "CPUs per node: $(job_cpus | xargs); $(slurm_node_gpus) GPU(s) on this node;" \
+       "SLURM_MPI_TYPE=${SLURM_MPI_TYPE:-unset}, whole cores of $SLURM_CPU_GRAIN CPU(s)"
+fi
 # The end line comes from the EXIT trap, so a task stopped by INT or TERM (scancel,
 # the walltime) prints it too, with exit 130 or 143; one killed outright (KILL)
 # prints none. Every later EXIT trap of this script ends with the same call, after
@@ -574,6 +713,11 @@ PULL_DIST=$FE_PULL_DIST
 # this function (202 retries, 166 rescued), while the probe ran five 20 ns
 # replicas with no retry and lost the whole structure whenever ONE of them died:
 # 20 of the 22 PROBE_FAILs, 1 - exp(-4.4 x 0.1) = 36% expected, 48% observed.
+#
+# MDRUN_LAUNCH, when set, starts the run elsewhere: a probe replica on another node
+# of the allocation is `srun ... timeout ... gmx mdrun` (probe_pool), so the time
+# limit runs and kills there, and a TERM to srun reaches timeout and mdrun.
+MDRUN_LAUNCH=()
 run_leg_mdrun() {
   local out="$1" tmo="$2"; shift 2
   local tries=${GROSCORE_LEG_RETRIES:-2}
@@ -583,7 +727,7 @@ run_leg_mdrun() {
     return 1
   fi
   while [[ $i -le $tries ]]; do
-    run_bg timeout -s 9 "$tmo" gmx mdrun -ntmpi 1 -ntomp $nt $GPUOPT -deffnm "$out" "$@"
+    run_bg "${MDRUN_LAUNCH[@]}" timeout -s 9 "$tmo" gmx mdrun -ntmpi 1 -ntomp $nt $GPUOPT -deffnm "$out" "$@"
     [[ -f "${out}.gro" ]] && return 0
     if [[ $i -lt $tries ]]; then
       echo "  leg $out did not finish (attempt $i of $tries); retrying from step 0."
@@ -1851,6 +1995,15 @@ with open('$CUTOUT_PDB', 'w') as f:
         # chain writes its grompp and mdrun output to probe<rep>.out. A replica that
         # fails stops the setup as PROBE_FAIL once the others have finished, so a
         # re-run keeps every replica that completed.
+        #
+        # UNDER SLURM, IN AN ALLOCATION OF SEVERAL NODES OR GPUS (probe_slots), the
+        # replicas take its GPUs in turn instead: each its own GPU while there are
+        # enough, every node's replicas sharing its CPUs. A replica on another node
+        # runs each mdrun as a one-task step there, srun --overlap so the steps of
+        # several replicas share the node, with all the CPUs the job holds there and
+        # unbound (--cpu-bind=none, mdrun -pin off): a step's cgroup holds only the
+        # CPUs it asks for, and three overlapping steps that asked for 4 each all got
+        # the same two cores (VSC-5, 2026-12-19). Its grompp runs here.
         probe_chain() {
           local rep=$1 prev=emin_probe pstage pout
           for pstage in nvt_1 nvt_2 nvt_3 nvt_4 nvt_5 npt; do
@@ -1874,20 +2027,28 @@ with open('$CUTOUT_PDB', 'w') as f:
           return 0
         }
         probe_pool() {
-          local rep g pids=() ids=() rc=0 p
+          local rep i g node pnt pids=() ids=() rc=0 p
           trap 'kill -TERM "${pids[@]}" 2>/dev/null; wait; exit 143' TERM
           trap 'kill -TERM "${pids[@]}" 2>/dev/null; wait; exit 130' INT
           IFS=, read -r -a ids <<< "${GROSCORE_GPU_IDS:-}"
           for rep in $(seq 1 $N_PROBES); do
-            g=""
-            [[ ${#ids[@]} -gt 0 ]] && g=${ids[$(( (rep - 1) % ${#ids[@]} ))]}
+            i=$((rep - 1)); g=""; node=""; pnt=$PROBE_NT
+            if [[ ${#PROBE_NODE[@]} -gt 0 ]]; then
+              node=${PROBE_NODE[$i]}; g=${PROBE_GPU[$i]}; pnt=${PROBE_THREADS[$i]}
+            elif [[ ${#ids[@]} -gt 0 ]]; then
+              g=${ids[$(( i % ${#ids[@]} ))]}
+            fi
             # The chain records no leg in the locks (the pool is the leg), runs
-            # PROBE_NT threads, pins nothing, and stops its own mdrun on INT/TERM.
-            ( JOB_LOCK=""; TASK_LOCK=""; nt=$PROBE_NT
+            # its replica's threads, pins nothing, and stops its own mdrun on INT/TERM.
+            ( JOB_LOCK=""; TASK_LOCK=""; nt=$pnt
               if [[ -n "$g" ]]; then GPUOPT="-gpu_id $g -pin off"; elif [[ -z "$GPUOPT" ]]; then GPUOPT="-pin off"; fi
+              if [[ -n "$node" && "$node" != "${SLURMD_NODENAME:-}" ]]; then
+                MDRUN_LAUNCH=(srun --overlap --nodes=1 --ntasks=1 --nodelist="$node"
+                              --cpus-per-task="$(node_cpus "$node")" --cpu-bind=none --mpi=none)
+              fi
               trap 'stop_leg; exit 143' TERM
               trap 'stop_leg; exit 130' INT
-              echo "===== probe replica $rep, $(date '+%F %T'), $nt OpenMP thread(s), ${GPUOPT} ====="
+              echo "===== probe replica $rep, $(date '+%F %T'), ${node:+on $node, }$nt OpenMP thread(s), ${GPUOPT} ====="
               probe_chain $rep ) >> probe${rep}.out 2>&1 &
             pids+=($!)
           done
@@ -1896,7 +2057,16 @@ with open('$CUTOUT_PDB', 'w') as f:
         }
         PROBE_CPUS=$(job_cpus | awk '{print $1 + 0}')
         PROBE_NT=$(echo "$PROBE_CPUS" | fit_ntomp $N_PROBES)
-        echo "Probe replicas 1-$N_PROBES side by side, $(ntomp_note $N_PROBES $PROBE_NT $PROBE_CPUS); output in probe<rep>.out."
+        if probe_slots $N_PROBES; then
+          _where=""
+          for ((_i = 0; _i < N_PROBES; _i++)); do
+            _where+="${_where:+, }$((_i + 1)) on ${PROBE_NODE[$_i]} GPU ${PROBE_GPU[$_i]:--} (${PROBE_THREADS[$_i]} thread(s))"
+          done
+          echo "Probe replicas side by side over the allocation's GPUs: $_where; output in probe<rep>.out."
+          unset _where _i
+        else
+          echo "Probe replicas 1-$N_PROBES side by side, $(ntomp_note $N_PROBES $PROBE_NT $PROBE_CPUS); output in probe<rep>.out."
+        fi
         run_bg probe_pool
         PROBE_TRAJ=(); PROBE_TPR=(); PROBE_BAD=0
         for rep in $(seq 1 $N_PROBES); do
@@ -2380,12 +2550,38 @@ REPLEX_STEPS=$(awk -v p="$FE_REPLEX_PS" -v d="$DT" 'BEGIN{printf "%d", p / d + 0
 # otherwise), which gets '-n <states>'. Each rank runs hremd_ntomp NS OpenMP threads:
 # GROSCORE_HREMD_NTOMP when set, else fit_ntomp over job_cpus (top of this file), and
 # srun is given -c explicitly (SRUN_CPUS_PER_TASK), so each rank is bound to as many
-# CPUs as it runs threads. GPUs: under SLURM mdrun spreads
-# the ranks over the GPUs the job was given; with --run-local, GROSCORE_GPU_IDS
-# (all of the run's GPUs, comma-separated) or GROSCORE_GPU_ID is passed as -gpu_id.
+# CPUs as it runs threads; where SLURM gives tasks whole cores, the fit counts them
+# so (SLURM_CPU_GRAIN). In an allocation of several nodes srun also gets --nodes
+# (ladder_layout), so the ranks are spread evenly over the nodes, a block of
+# neighbouring states on each, rather than packed onto the first. GPUs: under SLURM
+# mdrun spreads each node's ranks over the GPUs the job holds there; with
+# --run-local, GROSCORE_GPU_IDS (all of the run's GPUs, comma-separated) or
+# GROSCORE_GPU_ID is passed as -gpu_id.
+# srun starts gmx_mpi with the MPI plugin SLURM_MPI_TYPE names, else the cluster's
+# MpiDefault; where that is none (VSC-5), the ranks would not find each other, so the
+# VSC-5 GroScore-FE template sets SLURM_MPI_TYPE=pmi2.
 # GROMACS runs the update on the CPU under replica exchange.
 # GROSCORE_MDRUN_EXTRA is appended to every mdrun of this phase (e.g. '-nb cpu' for
 # a test without a GPU).
+# ONE GPU PER RANK. mdrun deals the GPU tasks of a node's ranks (a ladder rank has
+# two, nonbonded and PME) over the GPUs it may use in turn and then sorts them, so
+# where an odd number of ranks shares a node with two GPUs one rank gets one GPU for
+# each task, which mdrun refuses ("more than one GPU device on a rank"): the 3 + 3
+# ranks of a 6-state ladder over two A100 nodes, 2026-12-19, as 9 + 9 of stage I,
+# 3 + 2 of a 5-state ladder or any odd ladder on one node with -gpu_id 0,1 would be.
+# Where a rank could see several GPUs it is therefore started through rank_gpu
+# (RANK_GPU), which leaves it one of them in CUDA_VISIBLE_DEVICES, its local rank
+# number modulo their count, and then execs gmx_mpi, so mdrun sees one GPU per rank.
+# The local rank is OpenMPI's or MPICH's when mpirun started it, else SLURM_LOCALID
+# (srun). Under SLURM the GPUs are those the rank sees on its node; with --run-local,
+# GROSCORE_GPU_IDS (CUDA numbers as the job sees them). Checked on two A100 nodes
+# (2026-12-19): 6 states as 3 + 3 and 5 as 3 + 2 ranks, GPUs 0, 1, 0 on each node,
+# exchanging across the node boundary.
+# A ladder placed by the packing job (utils/fe_pack.py) names each rank's GPU and
+# hardware threads instead (GROSCORE_RANK_GPU_LIST, GROSCORE_RANK_CPU_LIST, one entry
+# per rank, picked by its global rank): rank_gpu keeps that GPU and pins the rank
+# there (taskset), which SLURM does not do for --overlap --whole steps.
+RANK_GPU_SH='ids=${GROSCORE_RANK_GPUS:-${CUDA_VISIBLE_DEVICES:-}}; IFS=, read -r -a ids <<< "$ids"; c=""; if [[ -n "${GROSCORE_RANK_GPU_LIST:-}" ]]; then p=${OMPI_COMM_WORLD_RANK:-${SLURM_PROCID:-0}}; read -r -a gl <<< "$GROSCORE_RANK_GPU_LIST"; read -r -a cl <<< "${GROSCORE_RANK_CPU_LIST:-}"; g=${gl[p]:-0}; g=${ids[g]:-$g}; c=${cl[p]:-}; [[ "$c" == - ]] && c=""; export CUDA_VISIBLE_DEVICES=$g; elif (( ${#ids[@]} > 1 )); then r=${OMPI_COMM_WORLD_LOCAL_RANK:-${MPI_LOCALRANKID:-${SLURM_LOCALID:-0}}}; g=${ids[r % ${#ids[@]}]}; if [[ -n "${GROSCORE_RANK_GPUS:-}" && -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then IFS=, read -r -a vis <<< "$CUDA_VISIBLE_DEVICES"; g=${vis[g]:-$g}; fi; export CUDA_VISIBLE_DEVICES=$g; fi; unset GROSCORE_RANK_GPUS GROSCORE_RANK_GPU_LIST GROSCORE_RANK_CPU_LIST; if [[ -n "$c" ]]; then exec taskset -c "$c" "$@"; fi; exec "$@"'
 GMX_MPI=${GROSCORE_GMX_MPI:-gmx_mpi}
 if [[ -n "${GROSCORE_MPIRUN:-}" ]]; then
   MPIRUN=$GROSCORE_MPIRUN
@@ -2398,15 +2594,54 @@ hremd_ntomp() {
   if [[ -n "${GROSCORE_HREMD_NTOMP:-}" ]]; then
     echo "$GROSCORE_HREMD_NTOMP"; return 0
   fi
-  job_cpus | fit_ntomp "$1"
+  job_cpus | fit_ntomp "$1" $SLURM_CPU_GRAIN
 }
 HREMD_GPUOPT=""
-if [[ -n "${GROSCORE_GPU_IDS:-}" ]]; then
+RANK_GPU=()
+if [[ "${GROSCORE_GPU_IDS:-}" == *,* ]]; then
+  HREMD_GPUOPT="-pin off"
+  RANK_GPU=(env GROSCORE_RANK_GPUS=$GROSCORE_GPU_IDS bash -c "$RANK_GPU_SH" rank_gpu)
+elif [[ -n "${GROSCORE_GPU_IDS:-}" ]]; then
   HREMD_GPUOPT="-gpu_id $GROSCORE_GPU_IDS -pin off"
 elif [[ -n "${GROSCORE_GPU_ID:-}" ]]; then
   HREMD_GPUOPT="-gpu_id $GROSCORE_GPU_ID -pin off"
+elif [[ -n "${SLURM_JOB_ID:-}" ]] && (( $(slurm_node_gpus) > 1 )); then
+  RANK_GPU=(bash -c "$RANK_GPU_SH" rank_gpu)
 fi
 MDRUN_EXTRA=(${GROSCORE_MDRUN_EXTRA:-})
+
+# PACKED TASKS. In legacy mode in an allocation of several GPUs, utils/fe_pack.py runs
+# every preparation and ladder as its own task, side by side (pack_wanted, below), and
+# places each: GROSCORE_PACK_HOSTS, _GPUS and _CPUS hold one entry per rank (a node;
+# the position of its GPU in that node's CUDA_VISIBLE_DEVICES; its hardware threads,
+# comma-separated, or - when unknown), GROSCORE_HREMD_NTOMP (a leg) or GROSCORE_NT (a
+# preparation) its threads. A preparation's mdruns run as one-task steps on its node,
+# pinned there, on its GPU; a leg's ladder as srun --overlap --whole -m arbitrary
+# (do_leg). Why --overlap --whole, and how ranks are placed: fe_pack.py's header. A
+# packed task never archives the structure; the packing job does, at its end.
+PACKED=""
+PACK_HOSTS=() PACK_GPUS=() PACK_CPUS=()
+if [[ "${GROSCORE_PACKED:-}" == 1 && "$TASK" == 1 && -n "${SLURM_JOB_ID:-}" ]]; then
+  PACKED=1
+  read -r -a PACK_HOSTS <<< "${GROSCORE_PACK_HOSTS:-}"
+  read -r -a PACK_GPUS <<< "${GROSCORE_PACK_GPUS:-}"
+  read -r -a PACK_CPUS <<< "${GROSCORE_PACK_CPUS:-}"
+  if [[ "$MODE" == prep && ${#PACK_HOSTS[@]} -ge 1 ]]; then
+    MDRUN_LAUNCH=(srun --overlap --whole --nodes=1 --ntasks=1 --nodelist=${PACK_HOSTS[0]}
+                  --cpu-bind=none --mpi=none)
+    [[ -n "${PACK_CPUS[0]:-}" && "${PACK_CPUS[0]}" != - ]] && MDRUN_LAUNCH+=(taskset -c ${PACK_CPUS[0]})
+    GPUOPT="-gpu_id ${PACK_GPUS[0]:-0} -pin off"
+    echo "  Placed by the packing job: on ${PACK_HOSTS[0]}, GPU ${PACK_GPUS[0]:-0}, hardware" \
+         "threads ${PACK_CPUS[0]:--}, $nt OpenMP thread(s)."
+  fi
+fi
+# "n1 GPU 0 x5, n1 GPU 1 x4, ...": where the packing job put a ladder's ranks.
+pack_summary() {
+  local i
+  for ((i = 0; i < ${#PACK_HOSTS[@]}; i++)); do
+    echo "${PACK_HOSTS[i]} ${PACK_GPUS[i]:-?}"
+  done | sort | uniq -c | awk '{printf "%s%s GPU %s x%d", (NR > 1 ? ", " : ""), $2, $3, $1}'
+}
 
 # One task at a time per repeat and task. A repeat's preparation and each of its
 # legs take their own lock, fe_r<R>/<task>.lock, with take_lock (top of this file):
@@ -2519,6 +2754,7 @@ do_prep() {
          && eq_stage $RD/nvt_4 $MDP_DIR/nvt_4.mdp $RD/nvt_3 60m \
          && eq_stage $RD/nvt_5 $MDP_DIR/nvt_5.mdp $RD/nvt_4 60m -n index.ndx \
          && eq_stage $RD/npt ./npt_eq_fe.mdp $RD/nvt_5 600m -n index.ndx \
+         && mark_npt $R \
          && eq_stage $RD/seed_eq ./seed_eq_fe.mdp $RD/npt 120m -n index.ndx; }; then
     echo "Repeat $R FAILED in its equilibration; a rerun goes on from the last finished stage."
     release_task_lock; return 1
@@ -2554,29 +2790,52 @@ do_prep() {
   release_task_lock
 }
 
+# THE BOUND LEG STARTS AFTER THE NPT (user, 2026-12-19). Its ladder starts from the
+# repeat's NPT (npt.gro, npt.cpt) and needs none of the seeding that follows it
+# (seed_eq and the nine seeding pulls, 4.5 of the preparation's 10.6 ns), so the
+# preparation marks the NPT done, fe_r<R>/npt.done, and the bound leg waits for that
+# instead of prep.done; the packing job (utils/fe_pack.py) starts it then, beside the
+# seeding. npt.done is written once per NPT: again only when npt.gro is newer (the NPT
+# was run again), so a preparation that goes on after a failed seeding pull does not
+# make the bound ladder built meanwhile look older than its start (ladder_matches).
+# A repeat prepared before npt.done existed has prep.done, which serves as well.
+mark_npt() {
+  local RD=fe_r$1
+  [[ -f $RD/npt.done && ! $RD/npt.gro -nt $RD/npt.done ]] && return 0
+  touch $RD/npt.done
+  echo "Repeat $1: NPT done (fe_r$1/npt.done); its bound leg may start."
+}
+npt_ready() {
+  local RD=fe_r$1
+  [[ -f $RD/npt.gro && -f $RD/npt.cpt && -f $RD/npt.done && ! $RD/npt.gro -nt $RD/npt.done ]]
+}
+
 # Wait for repeat R's preparation, as a task waits for the setup: while another task
 # holds fe_r<R>/prep.lock it is still running; once nobody does and there is no
-# prep.done, it failed, and there is nothing to run.
+# prep.done, it failed, and there is nothing to run. wait_prep R npt waits for the NPT
+# alone (npt_ready, or prep.done), as the bound leg does.
 wait_prep() {
-  local R=$1 RD=fe_r$1 waited=0
+  local R=$1 RD=fe_r$1 what=preparation waited=0
   local WAIT_MAX=${GROSCORE_SETUP_WAIT:-21600} WAIT_INT=${GROSCORE_SETUP_POLL:-30}
+  [[ "${2:-}" == npt ]] && what=NPT
   # The repeat's directory must exist for take_lock to answer: without it the lock
   # cannot be made, and a preparation that never started (or was killed before
   # its first stage) would read as one still running, held for the whole wait.
   mkdir -p "$RD"
-  while [[ ! -f $RD/prep.done ]]; do
+  while [[ ! -f $RD/prep.done ]] && ! { [[ $what == NPT ]] && npt_ready $R; }; do
     if take_lock $RD/prep.lock; then
       rm -rf $RD/prep.lock
       [[ -f $RD/prep.done ]] && return 0
-      echo "Repeat $R is not prepared (no fe_r$R/prep.done, and no task prepares it): its"
-      echo "  preparation failed or was never run. Resubmit with --restart."
+      [[ $what == NPT ]] && npt_ready $R && return 0
+      echo "Repeat $R is not prepared (no fe_r$R/prep.done$([[ $what == NPT ]] && echo " or npt.done"), and no task"
+      echo "  prepares it): its preparation failed or was never run. Resubmit with --restart."
       return 1
     fi
     if [[ $waited -ge $WAIT_MAX ]]; then
-      echo "Timed out after ${waited}s waiting for the preparation of repeat $R."
+      echo "Timed out after ${waited}s waiting for the $what of repeat $R."
       return 1
     fi
-    [[ $waited -eq 0 ]] && echo "Waiting for the preparation of repeat $R ($LOCK_OWNER) ..."
+    [[ $waited -eq 0 ]] && echo "Waiting for the $what of repeat $R ($LOCK_OWNER) ..."
     sleep $WAIT_INT &
     wait $!
     waited=$((waited+WAIT_INT))
@@ -2602,19 +2861,20 @@ ladder_done() {
 # how to start it from step 0). Every other run of this file (probe, preparation)
 # still never continues.
 #
-# ladder_matches LD NS MDP RD: every state's directory holds its tpr and the very mdp
-# this task would write (same template, same init-lambda-state, so the same lambdas
-# and restraint blocks), that tpr is newer than the preparation's marker and the
-# topology (no preparation or setup ran since it was built), and no state lies
-# beyond NS.
+# ladder_matches LD NS MDP READY: every state's directory holds its tpr and the very
+# mdp this task would write (same template, same init-lambda-state, so the same
+# lambdas and restraint blocks), that tpr is newer than READY, the marker of what the
+# ladder starts from (prep.done; the bound leg's npt.done, see mark_npt), and than the
+# topology (no preparation or setup ran since it was built), and no state lies beyond
+# NS.
 ladder_matches() {
-  local LD=$1 ns=$2 mdp=$3 RD=$4 k sd
+  local LD=$1 ns=$2 mdp=$3 ready=$4 k sd
   [[ -e $LD/$(printf 's%02d' $ns) ]] && return 1
   for ((k = 0; k < ns; k++)); do
     sd=$LD/$(printf 's%02d' $k)
     [[ -f $sd/hremd.tpr && -f $sd/hremd.mdp ]] || return 1
     sed -e "s/^init-lambda-state .*/init-lambda-state        = $k/" ./$mdp | cmp -s - $sd/hremd.mdp || return 1
-    [[ $sd/hremd.tpr -nt $RD/prep.done && $sd/hremd.tpr -nt topol.top ]] || return 1
+    [[ $sd/hremd.tpr -nt $ready && $sd/hremd.tpr -nt topol.top ]] || return 1
   done
   return 0
 }
@@ -2805,17 +3065,25 @@ ladder_watchdog() {
 # its stage's seeding pull nearest its lambda, x and v.
 do_leg() {
   local LEG=$1 R=$2 RD=fe_r$2 LD=fe_r$2/$1 li lams ns k sd mdp tries i ok t f res
-  local equil prod kind share span=() cpi cpt cfiles cmin cmax ctime cont_step why
+  local equil prod kind share span=() cpi cpt cfiles cmin cmax ctime cont_step why ready
   local mpi_initB=""
   if [[ -f $RD/$LEG.done ]]; then
     echo "Repeat $R leg $LEG: done already (fe_r$R/$LEG.done)."
     return 0
   fi
-  wait_prep $R || return 1
-  claim_task $RD/$LEG.lock "leg $LEG r$R" || return 1
-  protocol_ok "Repeat $R leg $LEG" || { release_task_lock; return 1; }
   li=$(leg_index $LEG)
   kind=${FE_LEG_KIND[$li]}
+  # The bound leg needs the NPT alone (mark_npt); a stage its seeding pull.
+  if [[ "$kind" == stage ]]; then wait_prep $R || return 1
+  else wait_prep $R npt || return 1; fi
+  claim_task $RD/$LEG.lock "leg $LEG r$R" || return 1
+  protocol_ok "Repeat $R leg $LEG" || { release_task_lock; return 1; }
+  ready=$RD/prep.done
+  if [[ "$kind" != stage && -f $RD/npt.done ]]; then
+    ready=$RD/npt.done
+    [[ -f $RD/prep.done ]] || echo "Repeat $R leg $LEG starts from the NPT (fe_r$R/npt.done); the" \
+                                   "preparation's seeding goes on beside it."
+  fi
   mdp=${FE_LEG_MDP[$li]}
   equil=$FE_LEG_EQUIL_PS
   prod=$FE_LEG_PROD_PS
@@ -2845,7 +3113,7 @@ do_leg() {
     if [[ $i -gt $tries ]]; then
       echo "Repeat $R leg $LEG FAILED: no complete ladder after $tries attempt(s) (see the"
       echo "  hremd.log of its states in $LD/)."
-      if ladder_matches $LD $ns $mdp $RD && compgen -G "$LD/s*/hremd*.cpt" > /dev/null; then
+      if ladder_matches $LD $ns $mdp $ready && compgen -G "$LD/s*/hremd*.cpt" > /dev/null; then
         echo "  Its states and checkpoints are kept, and the next task goes on from them;"
         echo "  remove $LD/ to run it from step 0 instead."
       fi
@@ -2858,7 +3126,7 @@ do_leg() {
     if [[ $i -gt 1 ]]; then why="did not finish (attempt $((i-1)) of $tries)"
     else why="was left unfinished by an earlier task"; fi
     cpi=()
-    if [[ -d $LD ]] && ladder_matches $LD $ns $mdp $RD; then
+    if [[ -d $LD ]] && ladder_matches $LD $ns $mdp $ready; then
       if cpt=$(ladder_checkpoint $LD $ns "$(ladder_unit $LD)"); then
         read -r cmin cmax ctime cfiles <<< "$cpt"
         cfiles=($cfiles)
@@ -2933,24 +3201,58 @@ do_leg() {
       done
     fi
     if [[ $ok -eq 1 ]]; then
-      local dirs=() ntomp cpus launch=($MPIRUN) srun_c=()
+      local dirs=() ntomp cpus launch=($MPIRUN) srun_c=() spread=() lay=()
+      local rank_gpu=("${RANK_GPU[@]}") gpuopt=$HREMD_GPUOPT
       for ((k = 0; k < ns; k++)); do dirs+=($LD/$(printf 's%02d' $k)); done
       ntomp=$(hremd_ntomp $ns)
-      [[ "$(basename "${launch[0]}")" == srun ]] && srun_c=(env SRUN_CPUS_PER_TASK=$ntomp)
-      if [[ -n "${GROSCORE_HREMD_NTOMP:-}" ]]; then
+      if [[ -n "$PACKED" && "$(basename "${launch[0]}")" == srun ]]; then
+        if [[ ${#PACK_HOSTS[@]} -ne $ns || ${#PACK_GPUS[@]} -ne $ns || ${#PACK_CPUS[@]} -ne $ns ]]; then
+          echo "Repeat $R leg $LEG FAILED: the packing job placed ${#PACK_HOSTS[@]} rank(s) for its"
+          echo "  $ns states."
+          release_task_lock; return 1
+        fi
+        printf '%s\n' "${PACK_HOSTS[@]}" > $LD/hosts.txt
+        srun_c=(env SLURM_HOSTFILE=$LD/hosts.txt GROSCORE_RANK_GPU_LIST="${PACK_GPUS[*]}"
+                GROSCORE_RANK_CPU_LIST="${PACK_CPUS[*]}")
+        spread=(--overlap --whole -m arbitrary --cpu-bind=none)
+        rank_gpu=(bash -c "$RANK_GPU_SH" rank_gpu)
+        gpuopt="-pin off"
+      elif [[ "$(basename "${launch[0]}")" == srun ]]; then
+        read -r -a lay <<< "$(ladder_layout $ns)"
+        if [[ ${#lay[@]} -eq 2 ]]; then
+          spread=(--nodes=${lay[0]})
+          [[ -z "${GROSCORE_HREMD_NTOMP:-}" ]] && ntomp=${lay[1]}
+        fi
+        srun_c=(env SRUN_CPUS_PER_TASK=$ntomp)
+      fi
+      if [[ ${#spread[@]} -gt 0 && "${spread[0]}" == --overlap ]]; then
+        echo "  Placed by the packing job: one rank per state, $ntomp OpenMP thread(s) each, on"
+        echo "  $(pack_summary)$( [[ " ${PACK_CPUS[*]} " == *" - "* ]] && echo ", not pinned" || echo ", each pinned to its cores")."
+      elif [[ -n "${GROSCORE_HREMD_NTOMP:-}" ]]; then
         echo "  OpenMP: $ntomp thread(s) per rank (GROSCORE_HREMD_NTOMP)."
+      elif [[ ${#spread[@]} -gt 0 ]]; then
+        echo "  OpenMP: one rank per state, spread over ${lay[0]} of the allocation's ${#SLURM_NODES[@]}" \
+             "nodes ($(( (ns + lay[0] - 1) / lay[0] )) or fewer on each), $ntomp OpenMP thread(s) each."
       else
         cpus=$(job_cpus | awk '{for (i = 1; i <= NF; i++) s += $i} END {print s + 0}')
         echo "  OpenMP: one rank per state, $(ntomp_note $ns $ntomp $cpus)."
       fi
-      echo "  $MPIRUN -n $ns $GMX_MPI mdrun -multidir <$ns states> -replex $REPLEX_STEPS -ntomp $ntomp $HREMD_GPUOPT ${MDRUN_EXTRA[*]} ${cpi[*]}"
+      if [[ "$(basename "${launch[0]}")" == srun && -z "${SLURM_MPI_TYPE:-}" && " ${launch[*]} " != *" --mpi"* ]]; then
+        echo "  Note: SLURM_MPI_TYPE is not set, so srun uses the cluster's MpiDefault; where that is"
+        echo "  none, every rank starts alone and mdrun -multidir fails (set it, e.g. pmi2, in the template)."
+      fi
+      if [[ ${#RANK_GPU[@]} -gt 0 && -z "$PACKED" ]]; then
+        echo "  GPUs: each rank keeps one GPU of its node (here ${GROSCORE_GPU_IDS:-${CUDA_VISIBLE_DEVICES:-}})," \
+             "its local rank modulo their count, in CUDA_VISIBLE_DEVICES (rank_gpu)."
+      fi
+      echo "  $MPIRUN ${spread[*]}${spread[*]:+ }-n $ns ${rank_gpu[*]:+rank_gpu }$GMX_MPI mdrun -multidir <$ns states> -replex $REPLEX_STEPS -ntomp $ntomp $gpuopt ${MDRUN_EXTRA[*]} ${cpi[*]}"
       # mdrun.out keeps every attempt's output (a continuation appends to the logs).
       echo "===== attempt $i, $(date '+%F %T')${cpi[*]:+, ${cpi[*]}} =====" >> $LD/mdrun.out
       rm -f $LD/watchdog.stopped
       WATCH_LADDER=$LD
       run_bg timeout -k 300 -s TERM "${GROSCORE_HREMD_TIMEOUT:-72h}" \
-          "${srun_c[@]}" $MPIRUN -n $ns $GMX_MPI mdrun -multidir "${dirs[@]}" -s hremd.tpr -deffnm hremd \
-          -dhdl dhdl.xvg -replex $REPLEX_STEPS -ntomp $ntomp $HREMD_GPUOPT "${MDRUN_EXTRA[@]}" \
+          "${srun_c[@]}" $MPIRUN "${spread[@]}" -n $ns "${rank_gpu[@]}" $GMX_MPI mdrun -multidir "${dirs[@]}" -s hremd.tpr -deffnm hremd \
+          -dhdl dhdl.xvg -replex $REPLEX_STEPS -ntomp $ntomp $gpuopt "${MDRUN_EXTRA[@]}" \
           "${cpi[@]}" >> $LD/mdrun.out 2>&1
       WATCH_LADDER=""
       stop_ladder_ranks $LD
@@ -2987,11 +3289,51 @@ do_leg() {
   release_task_lock
 }
 
+# ONE ALLOCATION, MANY GPUS. Legacy mode under SLURM in an allocation of more than one
+# GPU (groscore_fe.py --sequential with a template that names --nodes, such as
+# slurm/vsc5_fe_a40x4.sh) hands the repeats to utils/fe_pack.py: every preparation
+# and ladder runs as its own task (job.run --prep R / --leg NAME R, logging to
+# fe_r<R>/prep.out and fe_r<R>/<NAME>.out), side by side, placed on the allocation's
+# nodes, cores and GPUs (see PACKED TASKS above and fe_pack.py's header), and this
+# job archives the structure once all of them are done. GROSCORE_FE_PACK=0 runs them
+# one after another instead; the ladder launcher must be srun.
+pack_wanted() {
+  [[ "${GROSCORE_FE_PACK:-}" == 0 ]] && return 1
+  [[ -n "${SLURM_JOB_ID:-}" && -z "${GROSCORE_JOB_THREADS:-}" ]] || return 1
+  [[ "$(basename "${MPIRUN%% *}")" == srun ]] || return 1
+  (( ${#SLURM_NODES[@]} > 1 || $(slurm_node_gpus) > 1 ))
+}
+pack_repeats() {
+  local R l li n after args=()
+  for ((R = 1; R <= NUMREPEATS; R++)); do
+    [[ -f fe_r$R/prep.done ]] || args+=(--task prep:$R)
+    for li in "${!FE_LEGS[@]}"; do
+      l=${FE_LEGS[$li]}
+      # A leg lambda_schedule.gs gives no states gets one rank: its task says why it fails.
+      n=$(ladder $l | wc -w)
+      # The bound leg may start once the NPT is done (mark_npt), beside the seeding.
+      after=""
+      [[ "${FE_LEG_KIND[$li]}" != stage ]] && after=:npt.done
+      [[ -f fe_r$R/$l.done ]] || args+=(--task leg:$l:$R:$(( n > 0 ? n : 1 ))$after)
+    done
+  done
+  if [[ ${#args[@]} -eq 0 ]]; then
+    echo "Every repeat of $STRUCT_ID is done already."
+    return 0
+  fi
+  echo "=== FE repeats 1-$NUMREPEATS of $STRUCT_ID: preparations and ladders side by side ==="
+  run_bg python3 ../../utils/fe_pack.py --runner "$0" --nodes "${SLURM_NODES[*]:-$(hostname -s)}" \
+      --cpus "$(job_cpus)" --grain $SLURM_CPU_GRAIN --gpus $(slurm_node_gpus) \
+      --max-ntomp $MAX_NTOMP "${args[@]}"
+}
+
 FAILED=0
 if [[ "$MODE" == "prep" ]]; then
   do_prep $REPEAT_ARG || FAILED=1
 elif [[ "$MODE" == "leg" ]]; then
   do_leg $LEG_ARG $REPEAT_ARG || FAILED=1
+elif pack_wanted; then
+  pack_repeats || FAILED=1
 else
   for ((R = 1; R <= NUMREPEATS; R++)); do
     do_prep $R || { FAILED=1; continue; }
@@ -3002,6 +3344,8 @@ else
 fi
 if [[ $FAILED -eq 1 ]]; then
   echo "At least one task of $STRUCT_ID finished without its result."
+elif [[ -n "$PACKED" && "$MODE" == leg ]]; then
+  echo "Not archived by this task: the packing job archives $STRUCT_ID once all its tasks are done."
 elif [[ "$MODE" != "prep" ]]; then
   archive_structure
   if [[ $? -eq 2 && "$ARCHIVE_WHY" == "another task"* ]]; then

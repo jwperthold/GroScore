@@ -468,6 +468,29 @@ seq_script = open(os.path.join(run, "slurm_fe", "all_A.run")).read()
 check("-n 6 --restart --sequential: the job exports GROSCORE_NUMCYCLES=6",
       "export GROSCORE_NUMCYCLES=6\n" in seq_script and scripts(calls) == ["all_A.run", "all_B.run"],
       (calls, seq_script[-300:]))
+# A template that names its nodes (vsc5_fe_a40x4: two whole A40 nodes) is the
+# allocation of a --sequential job: no task shape is added, and its directives,
+# --nodes and the --export of the GROMACS build and SLURM_MPI_TYPE, stay in force.
+p, calls = gs(run, "--restart", "--sequential", "--slurm", "vsc5_fe_a40x4")
+seq_script = open(os.path.join(run, "slurm_fe", "all_A.run")).read()
+check("--sequential --slurm vsc5_fe_a40x4: one job each, without --ntasks or --cpus-per-task",
+      p.returncode == 0 and scripts(calls) == ["all_A.run", "all_B.run"]
+      and all(c == "--parsable slurm_fe/%s" % s for c, s in zip(calls, ("all_A.run", "all_B.run"))),
+      (calls, p.stdout[-300:]))
+check("  the script carries the template's --nodes, --gres and --export, and names it",
+      "#SBATCH --nodes=2\n" in seq_script and "#SBATCH --gres=gpu:2\n" in seq_script
+      and "SLURM_MPI_TYPE=pmi2" in seq_script and "GROSCORE_GMXRC=" in seq_script
+      and "# GroScore SLURM template: vsc5_fe_a40x4\n" in seq_script, seq_script[:400])
+check("  and says it runs on the template's nodes", "on the nodes of template vsc5_fe_a40x4" in p.stdout,
+      p.stdout[-300:])
+p, calls = gs(run, "--restart", "--sequential", "--leg-gpus", "1")
+check("  a --restart keeps the template; --leg-gpus 1 adds only --gres=gpu:1",
+      "SLURM template vsc5_fe_a40x4, as the previous submission" in p.stdout
+      and all(c.startswith("--parsable --gres=gpu:1 slurm_fe/all_") for c in calls) and len(calls) == 2,
+      (calls, p.stdout[-400:]))
+p, calls = gs(run, "--restart", "--slurm", "vsc5_fe_a40x4")
+check("  without --sequential it is refused: exit 1, nothing submitted, the reason given",
+      p.returncode == 1 and not calls and "add --sequential" in p.stdout, (calls, p.stdout[-300:]))
 runl = new_run("seq_local", ["A"], "numruns\t4\nprotocol_id\t%s\n" % CUR)
 os.makedirs(os.path.join(runl, "A"))
 put(os.path.join(work, "seq_local_driver.py"),

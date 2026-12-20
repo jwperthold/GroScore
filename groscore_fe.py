@@ -84,9 +84,9 @@ parser.add_argument('--slurm', type=str, default=None,
                          "without it uses the template of the previous submission).")
 parser.add_argument('--leg-gpus', dest='leg_gpus', type=int, default=None, metavar='N',
                     help="SLURM only: GPUs to request for each leg job, and each --sequential "
-                         "job (sbatch --gres=gpu:N, which overrides the template's); the ranks "
-                         "of the ladder share them. A leg job also asks for one task per lambda "
-                         "state. Default: the template's request.")
+                         "job (sbatch --gres=gpu:N, per node, which overrides the template's); "
+                         "the ranks of the ladder share them. A leg job also asks for one task "
+                         "per lambda state. Default: the template's request.")
 parser.add_argument('--run-local', dest='run_local', action='store_true',
                     help="Run on this machine instead of submitting to SLURM. Requires --ngpus.")
 parser.add_argument('--ngpus', type=int, default=0, metavar='N',
@@ -121,7 +121,12 @@ parser.add_argument('--temp', type=float, default=None, help=argparse.SUPPRESS)
 parser.add_argument('--sequential', action='store_true',
                     help="One job per structure running the setup, then every repeat's "
                          "preparation and legs in turn (needs an allocation as large as the "
-                         "largest ladder).")
+                         "largest ladder). Under SLURM it asks for one task per state of the "
+                         "largest ladder, unless the template names its nodes (#SBATCH "
+                         "--nodes, e.g. --slurm vsc5_fe_a40x4: two A40 nodes, four GPUs), "
+                         "which is then the allocation: the probe replicas take its GPUs in "
+                         "turn and every ladder is spread over its nodes. Such a template "
+                         "needs --sequential.")
 args = parser.parse_args()
 if args.run_local and args.ngpus < 1:
   parser.error("--run-local needs --ngpus N: the number of GPUs the jobs are distributed over")
@@ -624,6 +629,7 @@ def setup_and_submit(structids, structchains):
   if not os.path.isfile(job_src):
     print("Error: job_fe.run not found in %s" % script_dir); sys.exit(1)
   template = ""
+  nodes_template = False
   if not args.run_local:
     args.slurm, note, err = slurm_settings.choose_template(
         args.slurm, args.restart, glob.glob(os.path.join("slurm_fe", "*.run")) + ["array_submit.run"],
@@ -637,6 +643,17 @@ def setup_and_submit(structids, structchains):
       print("Error: SLURM template not found: %s" % slurm_template); sys.exit(1)
     template = slurm_settings.read_template(script_dir, args.slurm) + "\n" + \
         slurm_settings.marker(args.slurm).rstrip("\n")
+    # A template that names its nodes (#SBATCH --nodes / -N, e.g. vsc5_fe_a40x4: two
+    # whole A40 nodes) sizes the allocation of a whole workflow itself; job_fe.run
+    # spreads the probe replicas and every ladder over it. Every other job of a
+    # structure (a preparation, a single leg) would hold all of it for a fraction, so
+    # such a template is for --sequential only, and its jobs get no task shape here.
+    nodes_template = slurm_settings.names_nodes(template)
+    if nodes_template and not args.sequential:
+      print("Error: SLURM template %s sizes a whole allocation (#SBATCH --nodes), for one job "
+            "per structure that runs its whole workflow on it: add --sequential. Nothing was "
+            "submitted." % args.slurm)
+      sys.exit(1)
 
   with open("struct_map.gs", "w") as f:
     f.write("# Array_Index Structure_ID\n")
@@ -754,12 +771,22 @@ def setup_and_submit(structids, structchains):
                            "slots": biggest,
                            "gpu_all": True})
       else:
+        # A template that names its nodes is the allocation; else one task per state
+        # of the largest ladder.
+        if nodes_template:
+          extra = ["--gres=gpu:%d" % args.leg_gpus] if args.leg_gpus else []
+        else:
+          extra = leg_extra(biggest)
         slurm_job(os.path.join("slurm_fe", "all_%s.run" % sid), "feall_%s" % sid,
                   extract_snippet(sid) + "cd %s || exit 1\n./job.run\n" % sid,
-                  extra=leg_extra(biggest))
+                  extra=extra)
       counts["sequential"] += 1
-      print("  %s: one job for the setup and %d repeat(s), %d task(s) wide"
-            % (sid, args.numruns, biggest))
+      if nodes_template and not args.run_local:
+        print("  %s: one job for the setup and %d repeat(s), on the nodes of template %s "
+              "(largest ladder %d states)" % (sid, args.numruns, args.slurm, biggest))
+      else:
+        print("  %s: one job for the setup and %d repeat(s), %d task(s) wide"
+              % (sid, args.numruns, biggest))
       continue
 
     if not todo:

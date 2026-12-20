@@ -40,6 +40,23 @@ def read_template(script_dir, name):
         return f.read().rstrip("\n")
 
 
+def names_nodes(text):
+    """True when a template's directive block names the job's nodes (#SBATCH --nodes=K,
+    --nodes K or -N K): it then sizes the allocation itself, as the GroScore-FE
+    templates for one structure's whole workflow on several GPU nodes do."""
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or (s.startswith("#") and not s.startswith("#SBATCH")):
+            continue
+        if not s.startswith("#SBATCH"):
+            break                       # the first command ends sbatch's directive block
+        opts = s[len("#SBATCH"):].split()
+        for o in opts:
+            if o.startswith("--nodes") or o == "-N" or (o.startswith("-N") and o[2:].isdigit()):
+                return True
+    return False
+
+
 def marker(name):
     """The comment line that names a script's template (written after the template)."""
     return TEMPLATE_MARK + name + "\n"

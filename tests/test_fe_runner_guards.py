@@ -77,6 +77,16 @@ control flow, in seconds.
       watchdog stops a run whose states write no output for
       GROSCORE_HREMD_STALL minutes and leaves no mdrun behind.
 
+ [16] ONE WORKFLOW ON SEVERAL GPU NODES: probe replicas on every GPU of the
+      allocation, a ladder spread over its nodes, every rank keeping one GPU of its
+      node (rank_gpu); one node with one GPU as before.
+
+ [17] PACKED (utils/fe_pack.py): a packed leg launches as srun --overlap --whole -m
+      arbitrary, each rank on the node, GPU and cores it was given, and never
+      archives; a packed preparation runs each mdrun as a pinned one-task step on its
+      node; legacy mode on two A40 nodes packs the preparation and every ladder and
+      archives at the end; GROSCORE_FE_PACK=0 runs them in turn.
+
 Standalone, no pytest: python3 tests/test_fe_runner_guards.py
 """
 import json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, time
@@ -146,6 +156,9 @@ case "$sub" in
     if [[ -n "$FAKE_PROBE_SLEEP" && "$deffnm" == npt_probe* ]]; then
       echo "$$" > "$deffnm.fakepid"; sleep "$FAKE_PROBE_SLEEP" & wait $!; exit 1
     fi
+    # FAKE_SEED_SLEEP: every seeding pull of a preparation takes that long, so a test
+    # can see a leg start beside the seeding.
+    [[ -n "$FAKE_SEED_SLEEP" && "$deffnm" == */seed_unbind* ]] && { sleep "$FAKE_SEED_SLEEP" & wait $!; }
     if [[ -n "$deffnm" ]]; then
       echo "fake cpt" > "$deffnm.cpt"; echo "fake gro" > "$deffnm.gro"; echo "fake trr" > "$deffnm.trr"
       # without -dhdl, mdrun -deffnm writes dH/dlambda to <deffnm>.xvg
@@ -174,6 +187,8 @@ exit 0
 # once, then the run hangs that long, writing nothing (a TERM ends it).
 FAKE_GMX_MPI = r"""#!/bin/bash
 echo "gmx_mpi $*" >> "$GMXLOG"
+# the GPUs an mdrun would see, one line per run, in <gmx log>.cvd
+[[ "$1" == mdrun ]] && echo "${CUDA_VISIBLE_DEVICES-unset}" >> "$GMXLOG.cvd"
 # grompp (job_fe.run's initB check): -po gets the parameters as read, without
 # pull-coordN-initB for a GROMACS without merge request 6572 (FAKE_NO_INITB, or
 # FAKE_MPI_NO_INITB for this MPI build alone).
@@ -320,6 +335,43 @@ for name in ("fix_pdb.py", "cap_termini.py", "fix_ion_protonation.py",
     STUBS[name] = "pass\n"
 
 
+FAKE_SCONTROL = r"""#!/bin/bash
+case "$1 $2" in
+  "show hostnames") for n in ${FAKE_SLURM_NODES:-}; do echo "$n"; done ;;
+  "show config") echo "SelectTypeParameters    = ${FAKE_SLURM_SELECT:-CR_CORE_MEMORY}" ;;
+  "show node") echo "NodeName=$3 CoresPerSocket=8 ThreadsPerCore=${FAKE_SLURM_TPC:-1}" ;;
+  *) exit 1 ;;
+esac
+"""
+
+# A fake srun: logs its options and SRUN_CPUS_PER_TASK, then runs the command after them.
+FAKE_SRUN = r"""#!/bin/bash
+echo "srun c=${SRUN_CPUS_PER_TASK:-unset} $*" >> "$GMXLOG"
+while [[ $# -gt 0 && "$1" == -* ]]; do
+  case "$1" in -n|-N|-c|-w|-m) shift 2 ;; *) shift ;; esac
+done
+exec "$@"
+"""
+
+# A fake taskset: logs its CPU list and runs the command (no real CPU of this host).
+FAKE_TASKSET = r"""#!/bin/bash
+echo "taskset $*" >> "$GMXLOG"
+[[ "$1" == -c ]] && shift 2 || shift 1
+exec "$@"
+"""
+
+
+def a40_topology(names):
+    """fe_pack.py's discovery output for VSC-5 A40 nodes: 2 sockets x 8 cores x 2
+    threads (CPU c and c + 16 one core), GPU 0 next to socket 0, GPU 1 to socket 1."""
+    out = []
+    for h in names:
+        out.append("%s allowed 0-31" % h)
+        out += ["%s cpu %d %d %d" % (h, c, c % 16, (c % 16) // 8) for c in range(32)]
+        out += ["%s gpu 0 0-7,16-23" % h, "%s gpu 1 8-15,24-31" % h, "%s cvd 0,1" % h]
+    return "\n".join(out) + "\n"
+
+
 class Sandbox:
     def __init__(self, base):
         self.base = base
@@ -339,6 +391,11 @@ class Sandbox:
             with open(os.path.join(self.bin, name), "w") as f:
                 f.write(body)
             os.chmod(os.path.join(self.bin, name), 0o755)
+        # job_fe.run asks scontrol for the nodes of a SLURM allocation, whether SLURM
+        # gives tasks whole cores, and the node's threads per core; never the real one.
+        with open(os.path.join(self.bin, "scontrol"), "w") as f:
+            f.write(FAKE_SCONTROL)
+        os.chmod(os.path.join(self.bin, "scontrol"), 0o755)
         # Every task reports its GPUs at start and end; not this host's real ones.
         with open(os.path.join(self.bin, "nvidia-smi"), "w") as f:
             f.write('#!/bin/sh\necho "0, stub GPU, 00000000:01:00.0, 1 MiB, 2 MiB, 0 %"\n')
@@ -357,8 +414,11 @@ class Sandbox:
         return e
 
     def reset_logs(self):
-        for p in (self.gmxlog, self.stublog):
+        for p in (self.gmxlog, self.stublog, self.gmxlog + ".cvd"):
             open(p, "w").close()
+
+    def cvd(self):
+        return open(self.gmxlog + ".cvd").read().split()
 
     def gmx(self):
         return open(self.gmxlog).read().splitlines()
@@ -786,8 +846,9 @@ with tempfile.TemporaryDirectory() as tmp:
     touch(s6d, "fe_r1/prep.lock/owner", text=owner + "\n")
     r = sb.job(s6d, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="1",
                GROSCORE_SETUP_POLL="1", GROSCORE_SETUP_WAIT="2")
-    check("  while a live task prepares it, the leg waits, then gives up: exit 1",
-          r.returncode == 1 and "Waiting for the preparation of repeat 1" in r.stdout
+    check("  while a live task prepares it, the leg waits (the bound leg: for the NPT), then "
+          "gives up: exit 1",
+          r.returncode == 1 and "Waiting for the NPT of repeat 1" in r.stdout
           and "Timed out after" in r.stdout and sb.gmx() == []
           and open(os.path.join(s6d, "fe_r1", "prep.lock", "owner")).read().strip() == owner,
           (r.returncode, r.stdout[-300:]))
@@ -1058,8 +1119,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # -----------------------------------------------------------------------
     print("\n[13] OpenMP threads per rank: fill what the leg may use, at most 4, at least 1")
     with open(os.path.join(sb.bin, "srun"), "w") as f:
-        f.write('#!/bin/bash\necho "srun c=${SRUN_CPUS_PER_TASK:-unset} $*" >> "$GMXLOG"\n'
-                '[[ "$1" == -n ]] && shift 2\nexec "$@"\n')
+        f.write(FAKE_SRUN)
     os.chmod(os.path.join(sb.bin, "srun"), 0o755)
     s13 = crafted(sb, "S13", proto=WANT_ID, prepared=True)
 
@@ -1351,6 +1411,334 @@ with tempfile.TemporaryDirectory() as tmp:
           in r.stdout and "no complete ladder after 1 attempt(s)" in r.stdout,
           (r.returncode, round(took), r.stdout[-500:]))
     check("  and its mdrun is gone", fake is not None and not alive, (fake, alive))
+
+    # -----------------------------------------------------------------------
+    print("\n[16] one workflow on several GPU nodes: probes on every GPU, ladders over every node")
+    # Two A40 nodes of VSC-5 as SLURM shows them to the batch script on the first:
+    # 32 CPUs and two GPUs each, whole cores of two threads per task.
+    A40X2 = dict(SLURM_JOB_ID="77", SLURM_JOB_NODELIST="n[1-2]", FAKE_SLURM_NODES="n1 n2",
+                 SLURMD_NODENAME="n1", SLURM_JOB_CPUS_PER_NODE="32(x2)", CUDA_VISIBLE_DEVICES="0,1",
+                 FAKE_SLURM_SELECT="CR_CORE_MEMORY,CR_ONE_TASK_PER_CORE", FAKE_SLURM_TPC="2",
+                 GROSCORE_MPIRUN="srun", SLURM_MPI_TYPE="pmi2")
+    s16 = crafted(sb, "S16", proto=WANT_ID, prepared=True)
+    # The real stage ladders (fe_protocol.STAGE_LADDERS), so the ranks split over the
+    # nodes as they will on VSC-5.
+    REAL = {l["name"]: ["%.6f" % x for x in P.STAGE_LADDERS[l["stage"]]] for l in P.stage_legs()}
+    touch(s16, "lambda_schedule.gs", text="# leg n L sigma source lambdas\n" + "".join(
+        "%s %d 1.0 1.0 stub %s\n" % (l, len(REAL[l]), " ".join(REAL[l])) for l in REAL)
+        + "bound 3 1.0 1.0 stub 0.000000 0.300000 1.000000\n")
+
+    def ladder_launch(leg, **extra):
+        r = sb.job(s16, ("--leg", leg, "1"), GROSCORE_NUMCYCLES="2", **extra)
+        m = [l for l in sb.gmx() if l.startswith("srun ")]
+        return r, (m[0] if len(m) == 1 else m)
+
+    ni = len(REAL["unbindI"])
+    r, line = ladder_launch("unbindI", **A40X2)
+    check("%d states on 2 nodes of 16 cores: srun --nodes=2, -c 2 (9 ranks of one core each per node)" % ni,
+          r.returncode == 0 and ni == 18 and isinstance(line, str)
+          and line.startswith("srun c=2 --nodes=2 -n 18 bash -c ")
+          and " rank_gpu gmx_mpi mdrun -multidir " in line
+          and " -ntomp 2 " in line + " ", (line[-200:], r.stdout[-400:]))
+    check("  each rank started through rank_gpu, which leaves it one GPU (local rank 0: GPU 0), "
+          "and the log says so",
+          sb.cvd() == ["0"] and "-gpu_id" not in line
+          and "GPUs: each rank keeps one GPU of its node (here 0,1), its local rank modulo their "
+              "count, in CUDA_VISIBLE_DEVICES (rank_gpu)." in r.stdout
+          and "srun --nodes=2 -n 18 rank_gpu gmx_mpi mdrun -multidir <18 states>" in r.stdout,
+          (sb.cvd(), [l for l in r.stdout.splitlines() if "GPU" in l or "rank_gpu" in l]))
+    check("  the log names the spread and the allocation, and no MPI-plugin note",
+          "spread over 2 of the allocation's 2 nodes (9 or fewer on each), 2 OpenMP thread(s) each" in r.stdout
+          and "SLURM allocation of 2 nodes (n1 n2), this one n1" in r.stdout
+          and "SLURM_MPI_TYPE is not set" not in r.stdout, r.stdout[-600:])
+    r, line = ladder_launch("unbindF", **dict(A40X2, SLURM_LOCALID="1"))
+    check("  local rank 1 of a node: GPU 1 of 0,1", r.returncode == 0 and sb.cvd() == ["1"], sb.cvd())
+    r, line = ladder_launch("unbindH", **dict(A40X2, FAKE_SLURM_SELECT="CR_CORE_MEMORY"))
+    nh = len(REAL["unbindH"])
+    check("  where tasks need not take whole cores, %d states: -c 4, 4 ranks on each node" % nh,
+          r.returncode == 0 and isinstance(line, str)
+          and line.startswith("srun c=4 --nodes=2 -n %d " % nh), line)
+    nc = len(REAL["unbindC"])
+    r, line = ladder_launch("unbindC", **dict(A40X2, SLURM_MPI_TYPE=""))
+    check("%d states: on both nodes at 4 threads, and a note that SLURM_MPI_TYPE is unset" % nc,
+          r.returncode == 0 and isinstance(line, str)
+          and line.startswith("srun c=4 --nodes=2 -n %d " % nc)
+          and "SLURM_MPI_TYPE is not set" in r.stdout, (line, r.stdout[-400:]))
+    ne = len(REAL["unbindE"])
+    r, line = ladder_launch("unbindE", **dict(A40X2, SLURM_JOB_NODELIST="n1", FAKE_SLURM_NODES="n1",
+                                              SLURM_JOB_CPUS_PER_NODE="16", CUDA_VISIBLE_DEVICES="0"))
+    check("one node with one GPU: srun starts gmx_mpi itself, as before",
+          r.returncode == 0 and isinstance(line, str)
+          and line.startswith("srun c=2 -n %d gmx_mpi mdrun " % ne)
+          and "rank_gpu" not in r.stdout and sb.cvd() == ["0"], (line, sb.cvd()))
+    # --run-local: the local runner hands a leg every GPU of the run (GROSCORE_GPU_IDS).
+    loc = dict(GROSCORE_GPU_IDS="0,1", GROSCORE_JOB_THREADS="12", OMPI_COMM_WORLD_LOCAL_RANK="1",
+               SLURM_LOCALID="0")
+    nd = len(REAL["unbindD"])
+    r = sb.job(s16, ("--leg", "unbindD", "1"), GROSCORE_NUMCYCLES="2", **loc)
+    mpi = [l for l in sb.gmx() if l.startswith("mpirun ")]
+    check("--run-local with GPUs 0,1: each rank through rank_gpu, -pin off and no -gpu_id; "
+          "mpirun's local rank 1 (not an outer SLURM_LOCALID) gets GPU 1",
+          r.returncode == 0 and len(mpi) == 1
+          and mpi[0].startswith("mpirun -n %d env GROSCORE_RANK_GPUS=0,1 bash -c " % nd)
+          and " rank_gpu gmx_mpi mdrun -multidir " in mpi[0] and " -pin off" in mpi[0]
+          and "-gpu_id" not in mpi[0] and sb.cvd() == ["1"], (mpi, sb.cvd()))
+    nb = len(REAL["unbindB"])
+    r = sb.job(s16, ("--leg", "unbindB", "1"), GROSCORE_NUMCYCLES="2", **dict(loc, GROSCORE_GPU_IDS="1"))
+    mpi = [l for l in sb.gmx() if l.startswith("mpirun ")]
+    check("--run-local with one GPU: -gpu_id 1 -pin off, as before",
+          r.returncode == 0 and len(mpi) == 1
+          and mpi[0].startswith("mpirun -n %d gmx_mpi mdrun -multidir " % nb)
+          and " -gpu_id 1 -pin off" in mpi[0] and "rank_gpu" not in r.stdout, mpi)
+    r, line = ladder_launch("unbindG", **dict(A40X2, SLURM_JOB_CPUS_PER_NODE="32,4"))
+    ng = len(REAL["unbindG"])
+    check("an allocation SLURM shaped for the ladder itself (32 + 4 CPUs): no --nodes, srun "
+          "follows it, -c 4 in whole cores (8 + 1 ranks fit %d states)" % ng,
+          r.returncode == 0 and isinstance(line, str) and line.startswith("srun c=4 -n %d bash -c " % ng),
+          line)
+
+    def probe_runs(s):
+        g = sb.gmx()
+        out = {}
+        for k in range(1, P.N_PROBES + 1):
+            mine = [i for i, l in enumerate(g) if "-deffnm npt_probe%d" % k in l
+                    and l.startswith("mdrun")]
+            via = [l for l in g if l.startswith("srun ") and "-deffnm npt_probe%d" % k in l]
+            out[k] = (g[mine[0]] if len(mine) == 1 else None, via[0] if len(via) == 1 else None)
+        return out
+
+    s16p = sb.struct("S16p")
+    r = sb.job(s16p, ("--setup",), **A40X2)
+    pr = probe_runs(s16p)
+    want = {1: ("n1", 0), 2: ("n2", 0), 3: ("n1", 1), 4: ("n2", 1), 5: ("n1", 0)}
+    ok = r.returncode == 0
+    for k, (node, gpu) in want.items():
+        md, via = pr[k]
+        ok = ok and md is not None and "-ntmpi 1 -ntomp 4 -gpu_id %d -pin off " % gpu in md
+        if node == "n1":
+            ok = ok and via is None
+        else:
+            ok = ok and via is not None and via.startswith(
+                "srun c=unset --overlap --nodes=1 --ntasks=1 --nodelist=n2 --cpus-per-task=32 "
+                "--cpu-bind=none --mpi=none timeout -s 9 600m gmx mdrun ")
+    check("2 nodes x 2 GPUs: probes 1, 3, 5 here on GPU 0, 1, 0; 2 and 4 on n2 through "
+          "srun --overlap with all its CPUs; 4 threads each", ok, (r.returncode, pr))
+    check("  and the log says where each one runs",
+          "Probe replicas side by side over the allocation's GPUs: 1 on n1 GPU 0 (4 thread(s)), "
+          "2 on n2 GPU 0 (4 thread(s)), 3 on n1 GPU 1 (4 thread(s)), 4 on n2 GPU 1 (4 thread(s)), "
+          "5 on n1 GPU 0 (4 thread(s))" in r.stdout
+          and "on n2, 4 OpenMP thread(s), -gpu_id 0 -pin off" in open(os.path.join(s16p, "probe2.out")).read(),
+          [l for l in r.stdout.splitlines() if "Probe replicas" in l])
+
+    s16q = sb.struct("S16q")
+    one = dict(A40X2, SLURM_JOB_NODELIST="n1", FAKE_SLURM_NODES="n1", SLURM_JOB_CPUS_PER_NODE="32")
+    r = sb.job(s16q, ("--setup",), **one)
+    pr = probe_runs(s16q)
+    check("one node with 2 GPUs: the probes alternate GPU 0 and 1 here, none through srun",
+          r.returncode == 0 and all(pr[k][0] is not None and pr[k][1] is None
+                                    and "-gpu_id %d -pin off" % ((k - 1) % 2) in pr[k][0]
+                                    for k in pr), pr)
+    s16r = sb.struct("S16r")
+    r = sb.job(s16r, ("--setup",), **dict(one, CUDA_VISIBLE_DEVICES="0", SLURM_JOB_CPUS_PER_NODE="16"))
+    pr = probe_runs(s16r)
+    check("one node with one GPU: as before (no -gpu_id, the old log line)",
+          r.returncode == 0 and all(pr[k][0] is not None and "-gpu_id" not in pr[k][0] for k in pr)
+          and "Probe replicas 1-%d side by side, " % P.N_PROBES in r.stdout, (pr, r.stdout[-300:]))
+
+    # -----------------------------------------------------------------------
+    print("\n[17] one allocation, many GPUs: preparations and ladders packed side by side")
+    with open(os.path.join(sb.bin, "taskset"), "w") as f:
+        f.write(FAKE_TASKSET)
+    os.chmod(os.path.join(sb.bin, "taskset"), 0o755)
+    shutil.copy(os.path.join(ROOT, "utils", "fe_pack.py"), os.path.join(sb.co, "utils"))
+    sched = open(os.path.join(s16, "lambda_schedule.gs")).read()
+    s17 = crafted(sb, "S17", proto=WANT_ID, prepared=True, runs="A 2 1 amber19sb_opc3 1")
+    touch(s17, "lambda_schedule.gs", text=sched)
+    ni = len(REAL["unbindI"])
+    hosts = ["n%d" % (k % 2 + 1) for k in range(ni)]
+    gpus = [str((k // 2) % 2) for k in range(ni)]
+    cpus = ["%d,%d,%d,%d" % (2 * (k // 2) % 16, 2 * (k // 2) % 16 + 16, 2 * (k // 2) % 16 + 1,
+                             2 * (k // 2) % 16 + 17) for k in range(ni)]
+    PK = dict(A40X2, GROSCORE_PACKED="1", GROSCORE_PACK_HOSTS=" ".join(hosts),
+              GROSCORE_PACK_GPUS=" ".join(gpus), GROSCORE_PACK_CPUS=" ".join(cpus),
+              GROSCORE_HREMD_NTOMP="4", SLURM_PROCID="3", GROSCORE_NUMCYCLES="1")
+    for l in ["bound"] + STAGES:
+        if l != "unbindI":
+            touch(s17, "fe_r1/%s.done" % l, text="")
+    r = sb.job(s17, ("--leg", "unbindI", "1"), **PK)
+    m = [l for l in sb.gmx() if l.startswith("srun ")]
+    line = m[0] if len(m) == 1 else m
+    check("a packed leg (%d states): srun --overlap --whole -m arbitrary, every rank through "
+          "rank_gpu, -ntomp 4 -pin off, no -gpu_id" % ni,
+          r.returncode == 0 and isinstance(line, str)
+          and line.startswith("srun c=unset --overlap --whole -m arbitrary --cpu-bind=none -n %d "
+                              "bash -c " % ni)
+          and " rank_gpu gmx_mpi mdrun -multidir " in line and " -ntomp 4 -pin off " in line + " "
+          and "-gpu_id" not in line, (line, r.stdout[-400:]))
+    hf = os.path.join(s17, "fe_r1", "unbindI", "hosts.txt")
+    check("  SLURM_HOSTFILE names each rank's node, in rank order",
+          os.path.isfile(hf) and open(hf).read().split() == hosts,
+          open(hf).read().split() if os.path.isfile(hf) else "no hosts.txt")
+    ts = [l for l in sb.gmx() if l.startswith("taskset ")]
+    check("  rank 3 (SLURM_PROCID) keeps GPU %s and is pinned to %s" % (gpus[3], cpus[3]),
+          sb.cvd() == [gpus[3]] and len(ts) == 1
+          and ts[0].startswith("taskset -c %s gmx_mpi mdrun -multidir " % cpus[3]), (sb.cvd(), ts))
+    check("  the log says where the packing job put the ranks, and nothing about rank_gpu's "
+          "local-rank rule",
+          "Placed by the packing job: one rank per state, 4 OpenMP thread(s) each, on" in r.stdout
+          and "n1 GPU 0 x5, n1 GPU 1 x4, n2 GPU 0 x5, n2 GPU 1 x4, each pinned to its cores."
+          in r.stdout and "its local rank modulo" not in r.stdout,
+          [l for l in r.stdout.splitlines() if "Placed" in l or "GPU" in l])
+    check("  the last leg of the structure done, but a packed task does not archive it",
+          os.path.isfile(os.path.join(s17, "fe_r1", "unbindI.done")) and os.path.isdir(s17)
+          and not os.path.exists(os.path.join(run, "S17.tar.gz"))
+          and "Not archived by this task: the packing job archives S17" in r.stdout,
+          (ls(os.path.join(s17, "fe_r1"), 40), r.stdout[-300:]))
+    nh = len(REAL["unbindH"])
+    os.remove(os.path.join(s17, "fe_r1", "unbindH.done"))
+    r = sb.job(s17, ("--leg", "unbindH", "1"), **dict(PK, GROSCORE_PACK_HOSTS=" ".join(hosts[:nh - 1])))
+    check("  a placement of %d ranks for %d states: FAILED, exit 1, nothing launched" % (nh - 1, nh),
+          r.returncode == 1 and "FAILED: the packing job placed %d rank(s) for its" % (nh - 1) in r.stdout
+          and not [l for l in sb.gmx() if l.startswith("srun ")], r.stdout[-300:])
+
+    s17p = crafted(sb, "S17p", proto=WANT_ID, runs="A 2 1 amber19sb_opc3 1")
+    touch(s17p, "lambda_schedule.gs", text=sched)
+    r = sb.job(s17p, ("--prep", "1"), **dict(PK, GROSCORE_PACK_HOSTS="n2", GROSCORE_PACK_GPUS="1",
+                                             GROSCORE_PACK_CPUS="8,24,9,25", GROSCORE_NT="4"))
+    md = [l for l in sb.gmx() if l.startswith("mdrun")]
+    via = [l for l in sb.gmx() if l.startswith("srun ")]
+    want = ("srun c=unset --overlap --whole --nodes=1 --ntasks=1 --nodelist=n2 --cpu-bind=none "
+            "--mpi=none taskset -c 8,24,9,25 timeout -s 9 ")
+    check("a packed preparation: every mdrun a one-task step on its node, pinned, -ntomp 4 "
+          "-gpu_id 1 -pin off",
+          r.returncode == 0 and os.path.isfile(os.path.join(s17p, "fe_r1", "prep.done"))
+          and len(md) >= 3 and len(via) == len(md) and all(v.startswith(want) for v in via)
+          and all("mdrun -ntmpi 1 -ntomp 4 -gpu_id 1 -pin off " in m for m in md),
+          (r.returncode, via[:2], md[:2], r.stdout[-300:]))
+    check("  and the log says where",
+          "Placed by the packing job: on n2, GPU 1, hardware threads 8,24,9,25, 4 OpenMP thread(s)."
+          in r.stdout, [l for l in r.stdout.splitlines() if "Placed" in l])
+    nd = os.path.join(s17p, "fe_r1", "npt.done")
+    se = os.path.join(s17p, "fe_r1", "seed_eq.gro")
+    check("the preparation marks its NPT done (fe_r1/npt.done) before the seeding",
+          os.path.isfile(nd) and os.path.isfile(se) and os.path.getmtime(nd) <= os.path.getmtime(se)
+          and "Repeat 1: NPT done (fe_r1/npt.done); its bound leg may start." in r.stdout,
+          r.stdout[-400:])
+    past = time.time() - 900
+    os.utime(os.path.join(s17p, "fe_r1", "npt.gro"), (past - 100, past - 100))
+    os.utime(nd, (past, past))
+    for f in ("prep.done", "seed_unbindI.gro"):
+        os.remove(os.path.join(s17p, "fe_r1", f))
+    r = sb.job(s17p, ("--prep", "1"), GROSCORE_NUMCYCLES="1")
+    check("  a preparation that goes on after a failed seeding pull leaves npt.done as it was",
+          r.returncode == 0 and os.path.isfile(os.path.join(s17p, "fe_r1", "prep.done"))
+          and abs(os.path.getmtime(nd) - past) < 1 and "NPT done" not in r.stdout,
+          (r.returncode, os.path.getmtime(nd) - past, r.stdout[-300:]))
+    s17n = crafted(sb, "S17n", proto=WANT_ID, prepared=True, runs="A 2 1 amber19sb_opc3 1")
+    os.remove(os.path.join(s17n, "fe_r1", "prep.done"))
+    touch(s17n, "fe_r1/npt.done", text="")
+    os.makedirs(os.path.join(s17n, "fe_r1", "prep.lock"))
+    touch(s17n, "fe_r1/prep.lock/owner", text=owner + "\n")
+    r = sb.job(s17n, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="1", GROSCORE_SETUP_POLL="1",
+               GROSCORE_SETUP_WAIT="2")
+    check("the preparation still seeding (prep.lock held), npt.done there: the bound leg runs",
+          r.returncode == 0 and os.path.isfile(os.path.join(s17n, "fe_r1", "bound.done"))
+          and "Waiting" not in r.stdout
+          and "Repeat 1 leg bound starts from the NPT (fe_r1/npt.done); the preparation's "
+              "seeding goes on beside it." in r.stdout
+          and any("-c fe_r1/npt.gro -t fe_r1/npt.cpt" in l for l in grompps(sb, "fe_r1/bound/")),
+          (r.returncode, r.stdout[-400:]))
+    r = sb.job(s17n, ("--leg", "unbindA", "1"), GROSCORE_NUMCYCLES="1", GROSCORE_SETUP_POLL="1",
+               GROSCORE_SETUP_WAIT="2")
+    check("  a stage leg waits for the whole preparation (here: times out), no gmx call",
+          r.returncode == 1 and "Waiting for the preparation of repeat 1" in r.stdout
+          and "Timed out after 2s waiting for the preparation of repeat 1." in r.stdout
+          and not [l for l in sb.gmx() if "fe_r1/unbindA" in l], r.stdout[-300:])
+    os.rename(os.path.join(s17n, "fe_r1", "npt.done"), os.path.join(s17n, "fe_r1", "npt.done.x"))
+    os.remove(os.path.join(s17n, "fe_r1", "bound.done"))
+    r = sb.job(s17n, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="1", GROSCORE_SETUP_POLL="1",
+               GROSCORE_SETUP_WAIT="2")
+    check("  without npt.done the bound leg waits for the NPT too",
+          r.returncode == 1 and "Waiting for the NPT of repeat 1" in r.stdout
+          and "Timed out after 2s waiting for the NPT of repeat 1." in r.stdout, r.stdout[-300:])
+    nb = len(LAM["bound"])
+    s17c = dead("S17c", leg="bound", hremd_cpt=[2000] * nb)
+    past = time.time() - 900
+    touch(s17c, "fe_r1/npt.done", text="")
+    os.utime(os.path.join(s17c, "fe_r1", "npt.gro"), (past - 100, past - 100))
+    os.utime(os.path.join(s17c, "fe_r1", "npt.done"), (past, past))
+    touch(s17c, "fe_r1/prep.done", text="")
+    r = sb.job(s17c, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="2")
+    m = mpiruns()
+    check("a bound ladder built after npt.done but before prep.done goes on from its checkpoints",
+          r.returncode == 0 and len(m) == 1 and m[0].endswith("-cpi hremd.cpt")
+          and "continuing it from the checkpoints of step 2000" in r.stdout
+          and not grompps(sb, "fe_r1/bound/"), (m, r.stdout[-400:]))
+    s17d = dead("S17d", leg="bound", hremd_cpt=[2000] * nb)
+    touch(s17d, "fe_r1/prep.done", text="")
+    r = sb.job(s17d, ("--leg", "bound", "1"), GROSCORE_NUMCYCLES="2")
+    check("  one without npt.done (prepared before it existed) is judged by prep.done, as before",
+          r.returncode == 0 and "built for another preparation or template" in r.stdout
+          and grompps(sb, "fe_r1/bound/"), r.stdout[-400:])
+
+    topo = os.path.join(tmp, "a40x2.topo")
+    with open(topo, "w") as f:
+        f.write(a40_topology(["n1", "n2"]))
+    s17l = sb.struct("S17L")
+    r = sb.job(s17l, (), **dict(A40X2, GROSCORE_PACK_TOPOLOGY=topo, GROSCORE_PACK_POLL="0.1",
+                                GROSCORE_NUMCYCLES="1", FAKE_SEED_SLEEP="0.4"))
+    arc = os.path.join(run, "S17L.tar.gz")
+    names, member = [], {}
+    if os.path.isfile(arc):
+        with tarfile.open(arc) as tf:
+            names = tf.getnames()
+            for n in ["S17L/pack_status.gs"] + ["S17L/fe_r1/%s.out" % l for l in ("prep", "bound")]:
+                if n in names:
+                    member[n] = tf.extractfile(n).read().decode()
+    check("legacy mode on 2 A40 nodes: setup, then the preparation and every ladder packed, "
+          "then archived by the job itself",
+          r.returncode == 0 and os.path.isfile(arc) and not os.path.isdir(s17l)
+          and "=== FE repeats 1-1 of S17L: preparations and ladders side by side ===" in r.stdout
+          and "Packing %d task(s) onto 2 node(s), ranks of 2 core(s) (4 threads) next to their GPU:"
+              % (1 + len(LAM)) in r.stdout
+          and "Archived S17L to S17L.tar.gz" in r.stdout
+          and all("S17L/fe_r1/%s.done" % l in names for l in LAM), (r.returncode, r.stdout[-800:]))
+    st = [l.split() for l in member.get("S17L/pack_status.gs", "").splitlines()
+          if l and not l.startswith("#")]
+    check("  pack_status.gs: every task done, exit 0", len(st) == 1 + len(LAM)
+          and all(x[4] == "done" and x[7] == "0" for x in st), st)
+    lines = r.stdout.splitlines()
+    at = lambda pat: next((i for i, l in enumerate(lines) if pat in l), -1)
+    pos = [at("  start leg bound r1 (fe_r1/npt.done is there; its preparation still runs): "),
+           at("  end prep r1: done")] + [at("  start leg %s r1: " % l) for l in STAGES]
+    check("  the bound leg starts once the NPT is done, beside the seeding; the stages after it",
+          min(pos) >= 0 and pos[0] < pos[1] < min(pos[2:])
+          and "S17L/fe_r1/npt.done" in names
+          and "Repeat 1 leg bound starts from the NPT (fe_r1/npt.done); the preparation's "
+              "seeding goes on beside it." in member.get("S17L/fe_r1/bound.out", ""),
+          [l for l in lines if l.startswith(("  start", "  end"))])
+    check("  each task logged in fe_r1/<task>.out; a packed leg leaves the archive to the job",
+          "Placed by the packing job: on n1, GPU 0" in member.get("S17L/fe_r1/prep.out", "")
+          and "Not archived by this task" in member.get("S17L/fe_r1/bound.out", ""),
+          (member.get("S17L/fe_r1/prep.out", "")[-300:], member.get("S17L/fe_r1/bound.out", "")[-300:]))
+    legs = [l for l in sb.gmx() if l.startswith("srun ") and "-multidir" in l]
+    check("  every ladder launched placed (--overlap --whole -m arbitrary), the preparation "
+          "pinned on n1",
+          len(legs) == len(LAM) and all(" --overlap --whole -m arbitrary " in l for l in legs)
+          and any(l.startswith("srun c=unset --overlap --whole --nodes=1 --ntasks=1 --nodelist=n1 "
+                               "--cpu-bind=none --mpi=none taskset -c 0,16,1,17 ") for l in sb.gmx()),
+          legs[:2])
+    s17m = crafted(sb, "S17M", proto=WANT_ID, prepared=True, runs="A 2 1 amber19sb_opc3 1")
+    touch(s17m, "lambda_schedule.gs", text=sched)
+    for l in ["bound"] + STAGES:
+        if l != "unbindC":
+            touch(s17m, "fe_r1/%s.done" % l, text="")
+    r = sb.job(s17m, (), **dict(A40X2, GROSCORE_FE_PACK="0", GROSCORE_NUMCYCLES="1"))
+    legs = [l for l in sb.gmx() if l.startswith("srun ") and "-multidir" in l]
+    check("GROSCORE_FE_PACK=0: the legs one after another, over the nodes as before, archived",
+          r.returncode == 0 and "side by side" not in r.stdout and len(legs) == 1
+          and legs[0].startswith("srun c=4 --nodes=2 -n %d " % len(REAL["unbindC"]))
+          and os.path.isfile(os.path.join(run, "S17M.tar.gz")), (legs, r.stdout[-400:]))
 
 print()
 if failures:

@@ -112,11 +112,15 @@ def input_pdb():
 FAKE_GMX = r"""#!/bin/bash
 echo "$*" >> "$GMXLOG"
 sub=$1; shift
-out=""
+out=""; f=""; po=""
 while [[ $# -gt 0 ]]; do
-  case "$1" in -o) out=$2; shift ;; esac
+  case "$1" in -o) out=$2; shift ;; -f) f=$2; shift ;; -po) po=$2; shift ;; esac
   shift
 done
+# grompp writes the parameters it read to -po: job_fe.run's setup looks there for
+# pull-coordN-initB before any work (require_initB), as a GROMACS with merge request
+# 6572 keeps it.
+[[ "$sub" == grompp && -n "$po" && -n "$f" ]] && cp "$f" "$po"
 case "$sub" in
   pdb2gmx) cat > /dev/null; [[ -n "$FAKE_PDB2GMX_FAIL" ]] && exit 1
            echo "fake gro" > "$out"; echo "fake top" > topol.top ;;

@@ -146,7 +146,7 @@ python ../groscore.py
 - `-ff, --forcefield` - Force field: `amber19sb_opc3` (default), `amber19sb_opc`, `gromos54a8`, `gromos54a8_rf` (GROMOS 54A8 with its reaction field), or `charmm36`
 - `--no-cutout` - Simulate the full protein structure (slower; the interface cutout is the default)
 - `--no-ligand-param` - Run without small-molecule ligands: none is parametrized, and each is left out of the topology and named in the job log. With AMBER19SB, modified amino acids are then replaced by their parent residues, and covalently bonded glycans are not fused: they are left out and named like the other ligands. Without this option, a CHARMM36 or GROMOS 54A8 run (no ligand parametrization) stops every structure with a ligand in the simulated region as `LIGAND_FAIL`, with one line per ligand in `ligand_failed.gs` (`... not parametrised: force field <ff> has no ligand parametrisation; pass --no-ligand-param to run without ligands`)
-- `--slurm` - SLURM template name from `slurm/` directory (default: `workstation`). Templates are plain `#SBATCH`-prefixed shell scripts; ship with `slurm/workstation.sh` (single workstation) and `slurm/vsc5.sh` (VSC-5 cluster). To target a different system, drop a new `<name>.sh` template into `slurm/` and pass `--slurm <name>`.
+- `--slurm` - SLURM template name from `slurm/` directory (default: `workstation`). Templates are plain `#SBATCH`-prefixed shell scripts; ship with `slurm/workstation.sh` (single workstation), `slurm/vsc5.sh` (VSC-5 cluster), and `slurm/vsc5_fe_a40x4.sh` and `slurm/vsc5_fe_a40x12.sh` (GroScore-FE `--sequential` on two or six A40 nodes). To target a different system, drop a new `<name>.sh` template into `slurm/` and pass `--slurm <name>`.
 - `--run-local` - Run the jobs on this machine, spread over the local GPUs. Requires `--ngpus`. See [Running Without SLURM](#running-without-slurm-single-multi-gpu-workstation)
 - `--ngpus N` - Number of GPUs to distribute local jobs over (mandatory with `--run-local`)
 - `--jobs-per-gpu N` - Concurrent jobs per GPU in local mode (default: 8; `0` starts every job at once)
@@ -507,6 +507,56 @@ thread of the machine. Only a ladder with more ranks than threads oversubscribes
 CPU, at one thread per rank, and the job log says so. `GROSCORE_HREMD_NTOMP` fixes the
 threads per rank instead, and `GROSCORE_HREMD_TIMEOUT` sets the time a ladder may
 run (default 72h). GROMACS runs the update on the CPU under replica exchange.
+
+**One structure on several GPU nodes (VSC-5 A40s).** With `--sequential` and a
+template that names its nodes, each structure's whole workflow runs in one
+allocation:
+
+```bash
+python groscore_fe.py --sequential --slurm vsc5_fe_a40x4    # 2 nodes, 4 A40s
+python groscore_fe.py --sequential --slurm vsc5_fe_a40x12   # 6 nodes, 12 A40s
+```
+
+Stage 0 and every grompp run on the first node, and the five probe replicas take
+the GPUs in turn, those on other nodes as `srun --overlap` steps there. Then
+`utils/fe_pack.py` runs every repeat's preparation and ladders side by side, each
+as its own task (`job.run --prep R` / `--leg NAME R`, logging to `fe_r<R>/prep.out`
+and `fe_r<R>/<NAME>.out`; `pack_status.gs` lists where and when each ran): the
+preparation first; the bound ladder as soon as the preparation's NPT is done
+(`fe_r<R>/npt.done`; it starts from the NPT, so it runs beside the seeding); then
+the stage ladders, largest first, each as soon as it fits. The job archives the
+structure at the end. The packer gives every rank two cores (four
+threads) next to its GPU and at most four ranks to an A40: measured on an A100 node
+with a 143k-atom system, one GPU gave 143 ns/day for one simulation of four
+threads, 309 for three and 318 for four, against 268 for eight of two threads. It
+places each rank itself (node, GPU, cores) and starts a ladder as
+`srun --overlap --whole -m arbitrary`, each rank pinned by `taskset`, since on
+VSC-5 a job step that asks for no GPU takes all of them and a second step waits,
+`--gres=gpu:1` steps own their GPU, and `--overlap` steps all get the same few cores.
+`GROSCORE_FE_PACK=0` runs the tasks one after another instead, each ladder spread
+over the nodes in blocks of neighbouring states.
+
+How many nodes, for one repeat (a simulation of the schedule on the throughputs
+above; the setup adds 4 to 5 h, its probe replicas):
+
+| Nodes (A40s) | Preparation and ladders | Node-hours with the setup |
+|---|---|---|
+| 2 (4) | 31 to 43 h | 70 to 95 |
+| 4 (8) | 17 to 21 h | 85 to 100 |
+| 6 (12) | 12 to 14 h | about 100 |
+| 8 (16) | 10.5 to 11.5 h | 115 to 125 |
+| 12 (24) | 6.5 to 8 h | 125 to 145 |
+
+The range is the bound ladder, 6 to 32 states beside the stages' 60. Two nodes cost
+the fewest node-hours; six finish within a day for about the same. Both templates
+point the job at the GROMACS build with merge request 6572 through
+`GROSCORE_GMXRC` (a `GMXRC.bash` that `job_fe.run` and `job.run` source before
+their first gmx call) and set `SLURM_MPI_TYPE=pmi2`, since srun's default MPI plugin
+on VSC-5 is none. Such a template needs `--sequential` (`groscore_fe.py` refuses it
+otherwise), and its jobs get no `--ntasks` from `groscore_fe.py`. (`job_fe.run` hands
+each rank its GPU itself, also outside the packer: left to mdrun, an odd number of
+ranks on a node of two GPUs puts one rank's nonbonded and PME tasks on different
+GPUs, which mdrun refuses.)
 
 A ladder that did not finish (a crash, a TERM at the walltime, a hang) goes on from
 its checkpoints at the next attempt: the newest set of `hremd.cpt` / `hremd_prev.cpt`
