@@ -9,10 +9,12 @@
 
 # GROSCORE-FE ON SIX A40s: one structure's whole workflow (setup, then every
 # repeat's preparation and legs) in one allocation of three whole zen2_0256_a40x2
-# nodes, 2 x A40, 16 cores / 32 CPUs and 250 GB each. Use it with --sequential:
-#     python groscore_fe.py --sequential --slurm vsc5_fe_a40x6
-# groscore_fe.py refuses it without, since a template that names --nodes sizes the
-# allocation itself.
+# nodes, 2 x A40, 16 cores / 32 CPUs and 250 GB each:
+#     python groscore_fe.py --slurm vsc5_fe_a40x6
+# A template that names --nodes sizes the allocation of a structure's whole workflow,
+# so groscore_fe.py submits one job per structure with it (as --sequential does)
+# rather than a chain of setup, preparation and leg jobs, each of which would hold
+# all of it.
 #
 # What runs where (job_fe.run): stage 0 on the first node; the five probe replicas
 # one per GPU, each pinned to the eight cores next to its GPU, those on other nodes

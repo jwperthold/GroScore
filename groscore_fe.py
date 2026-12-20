@@ -126,8 +126,8 @@ parser.add_argument('--sequential', action='store_true',
                          "largest ladder, unless the template names its nodes (#SBATCH "
                          "--nodes, e.g. --slurm vsc5_fe_a40x4: two A40 nodes, four GPUs), "
                          "which is then the allocation: the probe replicas take its GPUs in "
-                         "turn and every ladder is spread over its nodes. Such a template "
-                         "needs --sequential.")
+                         "turn and the preparations and ladders are packed onto them. Such a "
+                         "template runs one job per structure without this option.")
 args = parser.parse_args()
 if args.run_local and args.ngpus < 1:
   parser.error("--run-local needs --ngpus N: the number of GPUs the jobs are distributed over")
@@ -646,15 +646,17 @@ def setup_and_submit(structids, structchains):
         slurm_settings.marker(args.slurm).rstrip("\n")
     # A template that names its nodes (#SBATCH --nodes / -N, e.g. vsc5_fe_a40x4: two
     # whole A40 nodes) sizes the allocation of a whole workflow itself; job_fe.run
-    # spreads the probe replicas and every ladder over it. Every other job of a
-    # structure (a preparation, a single leg) would hold all of it for a fraction, so
-    # such a template is for --sequential only, and its jobs get no task shape here.
+    # spreads the probe replicas and packs the preparations and ladders onto it. Every
+    # other job of a structure (a preparation, a single leg) would hold all of it for a
+    # fraction, so such a template runs one job per structure (--sequential), given or
+    # not (USER 2026-12-20), and its jobs get no task shape here. Every other template,
+    # and --run-local, keep the chain of jobs: one job per structure there runs its
+    # ladders in turn on its GPU (a structure on one A40 would take 4-5 days).
     nodes_template = slurm_settings.names_nodes(template)
     if nodes_template and not args.sequential:
-      print("Error: SLURM template %s sizes a whole allocation (#SBATCH --nodes), for one job "
-            "per structure that runs its whole workflow on it: add --sequential. Nothing was "
-            "submitted." % args.slurm)
-      sys.exit(1)
+      args.sequential = True
+      print("SLURM template %s sizes a whole allocation (#SBATCH --nodes): one job per "
+            "structure runs its whole workflow on it, as with --sequential." % args.slurm)
 
   with open("struct_map.gs", "w") as f:
     f.write("# Array_Index Structure_ID\n")

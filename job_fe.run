@@ -163,9 +163,10 @@ if [[ -n "${SLURM_JOB_ID:-}" && ! "${GROSCORE_JOB_THREADS:-}" =~ ^[1-9][0-9]*$ ]
 fi
 
 # SEVERAL NODES, MANY GPUS. One structure's whole workflow can run in one SLURM
-# allocation of several GPU nodes (groscore_fe.py --sequential with a template that
-# sizes the allocation itself, such as slurm/vsc5_fe_a40x4.sh: two A40 nodes, four
-# GPUs). This script runs on the allocation's first node (SLURMD_NODENAME), and so do
+# allocation of several GPU nodes (groscore_fe.py with a template that sizes the
+# allocation itself, which implies --sequential, such as slurm/vsc5_fe_a40x4.sh: two
+# A40 nodes, four GPUs). This script runs on the allocation's first node
+# (SLURMD_NODENAME), and so do
 # stage 0, the preparation's single runs, every grompp and every analysis. The
 # simulations that run side by side use the rest:
 #   probe replicas  each on one GPU of the allocation in turn (probe_slots), on
@@ -3332,7 +3333,7 @@ do_leg() {
 }
 
 # ONE ALLOCATION, MANY GPUS. Legacy mode under SLURM in an allocation of more than one
-# GPU (groscore_fe.py --sequential with a template that names --nodes, such as
+# GPU (groscore_fe.py with a template that names --nodes, --sequential implied, such as
 # slurm/vsc5_fe_a40x4.sh) hands the repeats to utils/fe_pack.py: every preparation
 # and ladder runs as its own task (job.run --prep R / --leg NAME R, logging to
 # fe_r<R>/prep.out and fe_r<R>/<NAME>.out), side by side, placed on the allocation's

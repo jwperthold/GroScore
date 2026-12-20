@@ -489,8 +489,17 @@ check("  a --restart keeps the template; --leg-gpus 1 adds only --gres=gpu:1",
       and all(c.startswith("--parsable --gres=gpu:1 slurm_fe/all_") for c in calls) and len(calls) == 2,
       (calls, p.stdout[-400:]))
 p, calls = gs(run, "--restart", "--slurm", "vsc5_fe_a40x4")
-check("  without --sequential it is refused: exit 1, nothing submitted, the reason given",
-      p.returncode == 1 and not calls and "add --sequential" in p.stdout, (calls, p.stdout[-300:]))
+check("  without --sequential: one job per structure all the same, and the log says why",
+      p.returncode == 0 and scripts(calls) == ["all_A.run", "all_B.run"]
+      and all(c == "--parsable slurm_fe/%s" % s for c, s in zip(calls, ("all_A.run", "all_B.run")))
+      and "SLURM template vsc5_fe_a40x4 sizes a whole allocation (#SBATCH --nodes): one job per "
+      "structure runs its whole workflow on it, as with --sequential." in p.stdout,
+      (calls, p.stdout[-400:]))
+p, calls = gs(run, "--restart")
+check("  a --restart that reuses the template does the same, without --sequential or --slurm",
+      p.returncode == 0 and scripts(calls) == ["all_A.run", "all_B.run"]
+      and "SLURM template vsc5_fe_a40x4, as the previous submission" in p.stdout
+      and "as with --sequential" in p.stdout, (calls, p.stdout[-400:]))
 runl = new_run("seq_local", ["A"], "numruns\t4\nprotocol_id\t%s\n" % CUR)
 os.makedirs(os.path.join(runl, "A"))
 put(os.path.join(work, "seq_local_driver.py"),

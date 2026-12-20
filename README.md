@@ -510,14 +510,14 @@ CPU, at one thread per rank, and the job log says so. `GROSCORE_HREMD_NTOMP` fix
 threads per rank instead, and `GROSCORE_HREMD_TIMEOUT` sets the time a ladder may
 run (default 72h). GROMACS runs the update on the CPU under replica exchange.
 
-**One structure on several GPU nodes (VSC-5 A40s).** With `--sequential` and a
-template that names its nodes, each structure's whole workflow runs in one
-allocation:
+**One structure on several GPU nodes (VSC-5 A40s).** With a template that names its
+nodes, each structure's whole workflow runs in one allocation, one job per
+structure (`--sequential` is implied):
 
 ```bash
-python groscore_fe.py --sequential --slurm vsc5_fe_a40x4    # 2 nodes, 4 A40s
-python groscore_fe.py --sequential --slurm vsc5_fe_a40x6    # 3 nodes, 6 A40s
-python groscore_fe.py --sequential --slurm vsc5_fe_a40x12   # 6 nodes, 12 A40s
+python groscore_fe.py --slurm vsc5_fe_a40x4    # 2 nodes, 4 A40s
+python groscore_fe.py --slurm vsc5_fe_a40x6    # 3 nodes, 6 A40s
+python groscore_fe.py --slurm vsc5_fe_a40x12   # 6 nodes, 12 A40s
 ```
 
 Stage 0 and every grompp run on the first node, and the five probe replicas take
@@ -567,8 +567,11 @@ the fewest node-hours; six finish within a day for about the same. Both template
 point the job at the GROMACS build with merge request 6572 through
 `GROSCORE_GMXRC` (a `GMXRC.bash` that `job_fe.run` and `job.run` source before
 their first gmx call) and set `SLURM_MPI_TYPE=pmi2`, since srun's default MPI plugin
-on VSC-5 is none. Such a template needs `--sequential` (`groscore_fe.py` refuses it
-otherwise), and its jobs get no `--ntasks` from `groscore_fe.py`. (`job_fe.run` hands
+on VSC-5 is none. Such a template runs one job per structure without `--sequential`
+(a `--restart` that reuses it as well), and its jobs get no `--ntasks` from
+`groscore_fe.py`. Every other template keeps the chain of setup, preparation and leg
+jobs, since one job per structure on a single GPU would run the ladders one after
+another (4 to 5 days on one A40). (`job_fe.run` hands
 each rank its GPU itself, also outside the packer: left to mdrun, an odd number of
 ranks on a node of two GPUs puts one rank's nonbonded and PME tasks on different
 GPUs, which mdrun refuses.)
