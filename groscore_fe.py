@@ -106,7 +106,8 @@ parser.add_argument('--threads-per-job', dest='threads_per_job', type=int, defau
                          "a setup asks for per probe replica and a leg per rank. Not given, a "
                          "single simulation runs 1 thread, and the probe replicas and a leg's "
                          "ranks fill the CPU threads they may use, at most 4 each: with "
-                         "--run-local those the runner grants, under SLURM the allocation. "
+                         "--run-local those the runner grants, under SLURM the allocation "
+                         "(there a single simulation and a probe replica at most 8). "
                          "Not remembered: each submission uses its own value.")
 parser.add_argument('--restart', action='store_true',
                     help="Submit again for an existing run: re-queues missing or failed "

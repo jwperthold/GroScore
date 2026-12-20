@@ -483,7 +483,9 @@ its ranks share (SLURM only). With `--run-local` a leg occupies one slot per sta
 setup one per probe replica and a preparation one, of `--ngpus × --jobs-per-gpu`
 slots (`--run-local` only, by default one slot per CPU thread: the threads divided
 by `--ngpus`, 24 on a 24-thread machine with one GPU; a job larger than all of them
-runs alone), and legs and setups see every GPU. No simulation runs more than 4 OpenMP threads. Without
+runs alone), and legs and setups see every GPU. No simulation of a local run, and no rank of a
+ladder, runs more than 4 OpenMP threads (under SLURM a single simulation, such as a preparation or a
+probe replica, runs up to 8: on an A40 node one gave 199 ns/day at 8 threads against 138 at 4). Without
 `--threads-per-job` a single simulation runs 1, and the probe replicas and a leg's
 ranks share the CPU threads they may use, at most 4 each; `--threads-per-job N` (at
 most 4) gives every simulation at most N, singles, probe replicas and ranks alike
@@ -526,9 +528,16 @@ preparation first; the bound ladder as soon as the preparation's NPT is done
 (`fe_r<R>/npt.done`; it starts from the NPT, so it runs beside the seeding); then
 the stage ladders, largest first, each as soon as it fits. The job archives the
 structure at the end. The packer gives every rank two cores (four
-threads) next to its GPU and at most four ranks to an A40: measured on an A100 node
-with a 143k-atom system, one GPU gave 143 ns/day for one simulation of four
-threads, 309 for three and 318 for four, against 268 for eight of two threads. It
+threads) next to its GPU, both in one L3 cache, and at most four ranks to an A40.
+On VSC-5's A40 nodes (EPYC 7252, a 143k-atom system) one GPU gave 108 ns/day for one
+simulation of four threads, 269 for three and 339 to 370 for four; eight of two
+threads gave 364 in total but each at half the speed, and a ladder moves at the pace
+of its slowest rank, so in a simulation of the schedule no other rule was better
+throughout. Four two-core simulations gave 359 ns/day on an L3 cache each and 321
+straddling two. A preparation, and each of the setup's probe replicas, runs alone
+on its GPU: it gets all eight cores next to it with one thread on each (199 ns/day,
+against 138 on four cores and 105 on two cores of two threads), pinned like the
+ranks; the probe replicas get four each where five of them share four GPUs. The packer
 places each rank itself (node, GPU, cores) and starts a ladder as
 `srun --overlap --whole -m arbitrary`, each rank pinned by `taskset`, since on
 VSC-5 a job step that asks for no GPU takes all of them and a second step waits,
@@ -536,16 +545,16 @@ VSC-5 a job step that asks for no GPU takes all of them and a second step waits,
 `GROSCORE_FE_PACK=0` runs the tasks one after another instead, each ladder spread
 over the nodes in blocks of neighbouring states.
 
-How many nodes, for one repeat (a simulation of the schedule on the throughputs
-above; the setup adds 4 to 5 h, its probe replicas):
+How many nodes, for one repeat (a simulation of the schedule on the A40 throughputs
+above; the setup adds about 4.5 h on two nodes and 3 h on more, its probe replicas):
 
 | Nodes (A40s) | Preparation and ladders | Node-hours with the setup |
 |---|---|---|
-| 2 (4) | 31 to 43 h | 70 to 95 |
-| 4 (8) | 17 to 21 h | 85 to 100 |
-| 6 (12) | 12 to 14 h | about 100 |
-| 8 (16) | 10.5 to 11.5 h | 115 to 125 |
-| 12 (24) | 6.5 to 8 h | 125 to 145 |
+| 2 (4) | 28 to 36 h | 65 to 80 |
+| 4 (8) | 16.5 to 18 h | 80 to 85 |
+| 6 (12) | 11.5 to 12.5 h | about 90 |
+| 8 (16) | 11 to 11.5 h | 110 to 120 |
+| 12 (24) | about 6.7 h | about 115 |
 
 The range is the bound ladder, 6 to 32 states beside the stages' 60. Two nodes cost
 the fewest node-hours; six finish within a day for about the same. Both templates

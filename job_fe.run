@@ -60,22 +60,31 @@ if [[ -n "${GROSCORE_GMXRC:-}" ]]; then
   fi
 fi
 
-# OPENMP THREADS. No simulation of this script runs more than MAX_NTOMP OpenMP
-# threads per rank (USER 2026-12-01). A single mdrun (the minimisations, a
-# preparation's NVT, NPT and seeding pulls) runs nt of them: the threads the job was
-# given (GROSCORE_NT from the local runner, else SLURM_CPUS_PER_TASK), at most
-# MAX_NTOMP, as one thread-MPI rank. Where several run at once (the probe replicas,
-# the ranks of a ladder) they share the CPU threads the job may use, job_cpus below.
-# GROSCORE_MAX_NTOMP lowers the cap for every simulation of the job, never raises it:
-# groscore_fe.py --threads-per-job N sets it, through the local runner or the SLURM
-# script.
+# OPENMP THREADS. No rank of a ladder runs more than MAX_NTOMP = 4 OpenMP threads
+# (USER 2026-12-01), and no single simulation more than MAX_NTOMP_SINGLE = 8 (USER
+# 2026-12-20): a simulation alone on its GPU or its CPUs, the minimisations, a
+# preparation's NVT, NPT and seeding pulls, each probe replica. On VSC-5's A40 nodes
+# (EPYC 7252, a 143k-atom system with 2567 pull coordinates, 2026-12-20) one
+# simulation gave 199 ns/day at 8 threads on 8 cores against 138 at 4 threads on 4
+# and 105 on 2 cores of 2 threads: its update and pull code run on the CPU (GROMACS's
+# GPU LINCS refuses that many coupled constraints), so its cores set its pace, while
+# four ladder ranks of 4 threads already fill an A40's 8 cores. A single mdrun runs nt
+# threads: those the job was given (GROSCORE_NT from the local runner or the packing
+# job, else SLURM_CPUS_PER_TASK), at most MAX_NTOMP_SINGLE, as one thread-MPI rank.
+# Where several run at once (the probe replicas, the ranks of a ladder) they share the
+# CPU threads the job may use, job_cpus below. GROSCORE_MAX_NTOMP lowers both caps for
+# every simulation of the job, never raises them: groscore_fe.py --threads-per-job N
+# sets it, through the SLURM script or the local runner, which hands every job its own
+# cap (4 unless lower), so single simulations under --run-local stay at 4 at most.
 MAX_NTOMP=4
-if [[ "${GROSCORE_MAX_NTOMP:-}" =~ ^[1-9][0-9]*$ ]] && (( GROSCORE_MAX_NTOMP < MAX_NTOMP )); then
-  MAX_NTOMP=$GROSCORE_MAX_NTOMP
+MAX_NTOMP_SINGLE=8
+if [[ "${GROSCORE_MAX_NTOMP:-}" =~ ^[1-9][0-9]*$ ]]; then
+  (( GROSCORE_MAX_NTOMP < MAX_NTOMP )) && MAX_NTOMP=$GROSCORE_MAX_NTOMP
+  (( GROSCORE_MAX_NTOMP < MAX_NTOMP_SINGLE )) && MAX_NTOMP_SINGLE=$GROSCORE_MAX_NTOMP
 fi
 nt=${GROSCORE_NT:-${SLURM_CPUS_PER_TASK:-${SLURM_NTASKS:-4}}}
 [[ "$nt" =~ ^[1-9][0-9]*$ ]] || nt=1
-(( nt > MAX_NTOMP )) && nt=$MAX_NTOMP
+(( nt > MAX_NTOMP_SINGLE )) && nt=$MAX_NTOMP_SINGLE
 
 # Local multi-GPU mode (groscore_fe.py --run-local): utils/local_runner.py runs
 # many cycles side by side on one workstation and pins each of them to a single
@@ -88,8 +97,9 @@ if [[ -n "${GROSCORE_GPU_ID:-}" ]]; then
 fi
 
 # CPU THREADS OF SIMULATIONS RUN AT ONCE. The probe replicas of the setup and the
-# ranks of a ladder fill the CPU threads the job may use, at up to MAX_NTOMP each:
-# fit_ntomp N (job_cpus on stdin) gives the largest c <= MAX_NTOMP for which every
+# ranks of a ladder fill the CPU threads the job may use, at up to MAX_NTOMP_SINGLE
+# and MAX_NTOMP each: fit_ntomp N GRAIN CAP (job_cpus on stdin; GRAIN 1 and CAP
+# MAX_NTOMP unless given) gives the largest c <= CAP for which every
 # node holds its share of the N simulations at c threads each (the sum over nodes of
 # floor(threads / c) is at least N), else 1. Only more simulations than threads
 # oversubscribe the CPU, at 1 thread each, and the job log says so. The threads the
@@ -121,7 +131,7 @@ job_cpus_source() {
 # default, is the plain count.
 fit_ntomp() {
   local c
-  c=$(awk -v n="$1" -v cap=$MAX_NTOMP -v g="${2:-1}" '
+  c=$(awk -v n="$1" -v cap=${3:-$MAX_NTOMP} -v g="${2:-1}" '
     {for (c = cap; c > 1; c--) {u = int((c + g - 1) / g) * g; s = 0
                                 for (i = 1; i <= NF; i++) s += int($i / u)
                                 if (s >= n) {print c; exit}}
@@ -191,12 +201,22 @@ node_cpus() {
 # more than one node or GPU: PROBE_NODE[i], PROBE_GPU[i] (mdrun -gpu_id, counted in the
 # GPUs the job sees on that node) and PROBE_THREADS[i] for replica i+1. The replicas
 # take the GPUs node by node in turn (two nodes of two GPUs: n1/0, n2/0, n1/1, n2/1,
-# n1/0), and those on one node share its CPUs at up to MAX_NTOMP each. Returns 1 with
-# the arrays empty otherwise: one node with at most one GPU runs them as before.
-PROBE_NODE=(); PROBE_GPU=(); PROBE_THREADS=()
+# n1/0), and those on one node share its CPUs at up to MAX_NTOMP_SINGLE each. Returns
+# 1 with the arrays empty otherwise: one node with at most one GPU runs them as before.
+# PINNED, WHERE THE PACKER PLACES THEM: unless GROSCORE_FE_PACK=0, utils/fe_pack.py
+# --probes places them instead, as it places a preparation (PROBE_PIN[i], the CPUs of
+# replica i+1): each on cores next to its GPU, one thread on each, all of them on
+# MAX_NTOMP_SINGLE cores where every replica gets that many (three or more A40 nodes),
+# else on MAX_NTOMP cores (two), else as ranks of whole cores, each in one L3 cache.
+# On VSC-5's A40 nodes (EPYC 7252, 2026-12-20) one simulation gave 199 ns/day at 8
+# threads on 8 cores, 138 at 4 on 4 cores and 105 on 2 cores of 2 threads; unpinned,
+# the replicas' threads went wherever the kernel put them, the other socket included.
+# When the packer cannot place them (it says nothing), the replicas run unpinned as
+# before.
+PROBE_NODE=(); PROBE_GPU=(); PROBE_THREADS=(); PROBE_PIN=()
 probe_slots() {
-  local n=$1 nn=${#SLURM_NODES[@]} ng i k c cpus=() cnt=()
-  PROBE_NODE=(); PROBE_GPU=(); PROBE_THREADS=()
+  local n=$1 nn=${#SLURM_NODES[@]} ng i k c cpus=() cnt=() out node g th cp
+  PROBE_NODE=(); PROBE_GPU=(); PROBE_THREADS=(); PROBE_PIN=()
   (( nn > 0 )) || return 1
   ng=$(slurm_node_gpus)
   (( nn > 1 || ng > 1 )) || return 1
@@ -210,10 +230,23 @@ probe_slots() {
   for ((i = 0; i < n; i++)); do
     k=$(( i % nn ))
     c=$(( ${cpus[$k]:-1} / ${cnt[$k]} ))
-    (( c > MAX_NTOMP )) && c=$MAX_NTOMP
+    (( c > MAX_NTOMP_SINGLE )) && c=$MAX_NTOMP_SINGLE
     (( c < 1 )) && c=1
     PROBE_THREADS+=($c)
   done
+  if [[ "${GROSCORE_FE_PACK:-}" != 0 && -n "${SLURM_JOB_ID:-}" && -z "${GROSCORE_JOB_THREADS:-}" \
+        && -f ../../utils/fe_pack.py ]]; then
+    out=$(python3 ../../utils/fe_pack.py --nodes "${SLURM_NODES[*]}" --cpus "$(job_cpus)" \
+            --grain $SLURM_CPU_GRAIN --gpus "$ng" --max-ntomp $MAX_NTOMP \
+            --max-single $MAX_NTOMP_SINGLE --probes "$n" 2>/dev/null)
+    if [[ -n "$out" && $(wc -l <<< "$out") -eq $n ]] \
+       && awk 'NF != 4 || $2 !~ /^[0-9]+$/ || $3 !~ /^[1-9][0-9]*$/ {bad = 1} END {exit bad}' <<< "$out"; then
+      PROBE_NODE=(); PROBE_GPU=(); PROBE_THREADS=(); PROBE_PIN=()
+      while read -r node g th cp; do
+        PROBE_NODE+=("$node"); PROBE_GPU+=("$g"); PROBE_THREADS+=("$th"); PROBE_PIN+=("$cp")
+      done <<< "$out"
+    fi
+  fi
   return 0
 }
 # ladder_layout NS: "K C" when a ladder of NS ranks is to be spread over the nodes of
@@ -2027,28 +2060,35 @@ with open('$CUTOUT_PDB', 'w') as f:
           return 0
         }
         probe_pool() {
-          local rep i g node pnt pids=() ids=() rc=0 p
+          local rep i g node pnt pin pids=() ids=() rc=0 p
           trap 'kill -TERM "${pids[@]}" 2>/dev/null; wait; exit 143' TERM
           trap 'kill -TERM "${pids[@]}" 2>/dev/null; wait; exit 130' INT
           IFS=, read -r -a ids <<< "${GROSCORE_GPU_IDS:-}"
           for rep in $(seq 1 $N_PROBES); do
-            i=$((rep - 1)); g=""; node=""; pnt=$PROBE_NT
+            i=$((rep - 1)); g=""; node=""; pnt=$PROBE_NT; pin=""
             if [[ ${#PROBE_NODE[@]} -gt 0 ]]; then
               node=${PROBE_NODE[$i]}; g=${PROBE_GPU[$i]}; pnt=${PROBE_THREADS[$i]}
+              pin=${PROBE_PIN[$i]:-}; [[ "$pin" == - ]] && pin=""
             elif [[ ${#ids[@]} -gt 0 ]]; then
               g=${ids[$(( i % ${#ids[@]} ))]}
             fi
             # The chain records no leg in the locks (the pool is the leg), runs
-            # its replica's threads, pins nothing, and stops its own mdrun on INT/TERM.
+            # its replica's threads, pinned to the packer's CPUs if it gave any (with
+            # its GPU numbering: CUDA_DEVICE_ORDER=PCI_BUS_ID, as for packed tasks),
+            # and stops its own mdrun on INT/TERM.
             ( JOB_LOCK=""; TASK_LOCK=""; nt=$pnt
               if [[ -n "$g" ]]; then GPUOPT="-gpu_id $g -pin off"; elif [[ -z "$GPUOPT" ]]; then GPUOPT="-pin off"; fi
               if [[ -n "$node" && "$node" != "${SLURMD_NODENAME:-}" ]]; then
                 MDRUN_LAUNCH=(srun --overlap --nodes=1 --ntasks=1 --nodelist="$node"
                               --cpus-per-task="$(node_cpus "$node")" --cpu-bind=none --mpi=none)
               fi
+              if [[ -n "$pin" ]]; then
+                export CUDA_DEVICE_ORDER=PCI_BUS_ID
+                MDRUN_LAUNCH+=(taskset -c "$pin")
+              fi
               trap 'stop_leg; exit 143' TERM
               trap 'stop_leg; exit 130' INT
-              echo "===== probe replica $rep, $(date '+%F %T'), ${node:+on $node, }$nt OpenMP thread(s), ${GPUOPT} ====="
+              echo "===== probe replica $rep, $(date '+%F %T'), ${node:+on $node, }$nt OpenMP thread(s)${pin:+ on CPUs $pin}, ${GPUOPT} ====="
               probe_chain $rep ) >> probe${rep}.out 2>&1 &
             pids+=($!)
           done
@@ -2056,14 +2096,16 @@ with open('$CUTOUT_PDB', 'w') as f:
           return $rc
         }
         PROBE_CPUS=$(job_cpus | awk '{print $1 + 0}')
-        PROBE_NT=$(echo "$PROBE_CPUS" | fit_ntomp $N_PROBES)
+        PROBE_NT=$(echo "$PROBE_CPUS" | fit_ntomp $N_PROBES 1 $MAX_NTOMP_SINGLE)
         if probe_slots $N_PROBES; then
           _where=""
           for ((_i = 0; _i < N_PROBES; _i++)); do
-            _where+="${_where:+, }$((_i + 1)) on ${PROBE_NODE[$_i]} GPU ${PROBE_GPU[$_i]:--} (${PROBE_THREADS[$_i]} thread(s))"
+            _pin=${PROBE_PIN[$_i]:-}; [[ "$_pin" == - ]] && _pin=""
+            _where+="${_where:+, }$((_i + 1)) on ${PROBE_NODE[$_i]} GPU ${PROBE_GPU[$_i]:--} (${PROBE_THREADS[$_i]} thread(s)${_pin:+ on CPUs $_pin})"
           done
           echo "Probe replicas side by side over the allocation's GPUs: $_where; output in probe<rep>.out."
-          unset _where _i
+          [[ ${#PROBE_PIN[@]} -gt 0 ]] && echo "  Placed by utils/fe_pack.py: each on cores next to its GPU, pinned."
+          unset _where _i _pin
         else
           echo "Probe replicas 1-$N_PROBES side by side, $(ntomp_note $N_PROBES $PROBE_NT $PROBE_CPUS); output in probe<rep>.out."
         fi
@@ -3324,7 +3366,7 @@ pack_repeats() {
   echo "=== FE repeats 1-$NUMREPEATS of $STRUCT_ID: preparations and ladders side by side ==="
   run_bg python3 ../../utils/fe_pack.py --runner "$0" --nodes "${SLURM_NODES[*]:-$(hostname -s)}" \
       --cpus "$(job_cpus)" --grain $SLURM_CPU_GRAIN --gpus $(slurm_node_gpus) \
-      --max-ntomp $MAX_NTOMP "${args[@]}"
+      --max-ntomp $MAX_NTOMP --max-single $MAX_NTOMP_SINGLE "${args[@]}"
 }
 
 FAILED=0

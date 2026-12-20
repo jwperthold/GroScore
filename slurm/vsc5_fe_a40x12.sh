@@ -15,17 +15,18 @@
 # allocation itself.
 #
 # What runs where (job_fe.run): stage 0 on the first node; the five probe replicas
-# one per GPU, those on other nodes as srun steps there; then utils/fe_pack.py runs
-# the preparation and every ladder side by side, each rank on two cores next to its
-# GPU, at most four ranks per A40 (measured on VSC-5, see fe_pack.py's header), so
-# twelve A40s hold 48 ranks: one repeat's 66 to 92 states run in about two rounds.
-# Estimated for one repeat (a simulation of the schedule on the throughputs measured
-# on an A100 node, fe_pack.py): the setup about 4 h (its five 20 ns probe replicas,
-# 7 of the 12 GPUs idle meanwhile), then 12 to 14 h by the size of the bound ladder
-# (6 to 32 states), some 100 node-hours in all against 70 to 95 on two nodes
-# (vsc5_fe_a40x4.sh, 35 to 48 h). More nodes buy little: 8 nodes 10.5 to 11.5 h, 12
-# nodes 6.5 to 8 h, at 115 to 145 node-hours. Six nodes of the a40x2 QOS's 30 (60
-# GPUs) run five structures at a time.
+# one per GPU, each pinned to the eight cores next to its GPU, those on other nodes
+# as srun steps there; then utils/fe_pack.py runs the preparation (eight cores, one
+# thread on each) and every ladder side by side, each rank on two cores of one L3
+# cache next to its GPU, at most four ranks per A40 (measured on VSC-5's A40 nodes,
+# see fe_pack.py's header), so twelve A40s hold 48 ranks: one repeat's 66 to 92
+# states run in about two rounds. Estimated for one repeat (a simulation of the
+# schedule on the throughputs measured on these nodes, 2026-12-20): the setup about
+# 3 h (its five 20 ns probe replicas, 7 of the 12 GPUs idle meanwhile), then 11.5 to
+# 12.5 h by the size of the bound ladder (6 to 32 states), about 90 node-hours in all
+# against 65 to 80 on two nodes (vsc5_fe_a40x4.sh, 33 to 41 h). More nodes buy
+# little: 8 nodes 11 to 11.5 h, 12 nodes about 6.7 h, at 110 to 120 node-hours. Six
+# nodes of the a40x2 QOS's 30 (60 GPUs) run five structures at a time.
 #
 # GROMACS: the build with pull-coordN-initB (gitlab.com/jwperthold/gromacs
 # 6bec5a46ce0f) in /gpfs/data/fs72111/perthold/software/gromacs-2027-initB, gmx

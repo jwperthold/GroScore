@@ -15,22 +15,46 @@ pack_status.gs in the structure directory lists every task, where and when it ra
 RANKS OF TWO CORES, AT MOST FOUR PER A40. A ladder's replicas exchange every few
 ps, so a ladder moves at the pace of its slowest replica; one repeat's ten ladders
 (60 stage states and the bound ladder's 6-32) can share the GPUs at once. Measured
-on VSC-5 (2026-12-19, an A100 node, a 143k-atom GroScore system with the update on
-the CPU, as under replica exchange, each simulation pinned to cores next to its
-GPU), one GPU's total throughput was 143 ns/day for 1 simulation of 4 threads, 237
-for 2, 309 for 3 and 318 for 4 (8 cores), against 256 for 4 of 2 threads, 268 for 8
-of 2 and 259 for 16 of 1. So every rank gets ceil(MAX_NTOMP / threads per core)
-whole cores (2 cores, 4 threads, on VSC-5), next to its GPU where the node has them,
-and a GPU takes ranks of at most as many cores together as are next to it: 4 ranks
-per A40, whose node has 8 cores per GPU (an A100 node 16, so 8 ranks). A ladder
-that does not fit the allocation at that size even when nothing else runs gets 1
-core per rank; one with more ranks than the allocation has cores runs alone, one
-hardware thread per rank. Ladders are never squeezed in at 1 core beside others:
-in a simulation of one repeat's schedule on 2 to 12 A40 nodes with the throughputs
-above, starting ladders at 1 core rather than waiting, or running everything at
-once at 1 core, was up to a tenth faster in a few cases and up to a quarter slower
-in others, since a ladder in lockstep moves at its slowest rank and 2-thread ranks
-give the GPU less; this rule rests on the 4-thread figures alone.
+on VSC-5 (2026-12-19, an A100 node, a 143k-atom GroScore system with 2567 pull
+coordinates and the update on the CPU, as under replica exchange, each simulation
+pinned to cores next to its GPU), one GPU's total throughput was 143 ns/day for 1
+simulation of 4 threads, 237 for 2, 309 for 3 and 318 for 4 (8 cores), against 256
+for 4 of 2 threads, 268 for 8 of 2 and 259 for 16 of 1. So every rank gets
+ceil(MAX_NTOMP / threads per core) whole cores (2 cores, 4 threads, on VSC-5), next
+to its GPU where the node has them, and a GPU takes ranks of at most as many cores
+together as are next to it: 4 ranks per A40, whose node has 8 cores per GPU (an A100
+node 16, so 8 ranks). A ladder that does not fit the allocation at that size even
+when nothing else runs gets 1 core per rank; one with more ranks than the allocation
+has cores runs alone, one hardware thread per rank.
+The A40 nodes (2026-12-20, EPYC 7252, the same system, half a node each on four
+nodes) differ: 108, 205, 269 and 339-370 ns/day for 1 to 4 simulations of 4 threads,
+against 364 for 8 of 2 threads and 381 for 16 of 1, so smaller ranks give an A40
+more in total, but each runs at half (45 ns/day) or a quarter (24) of the speed. In
+a simulation of one repeat's schedule with those figures, ranks of one core were 4-7%
+faster on 6 nodes and 15-40% slower on 4 and 12; one-thread ranks 8-12% faster on 2-3
+nodes with a bound ladder of 16-32 states and up to 85% slower from 6 nodes on; the
+2-core rule was best or within a few per cent elsewhere, and no rule was better
+throughout. The rule stands on both, and ladders are never squeezed in at 1 core
+beside others (on the A100 figures up to a quarter slower).
+
+ONE L3 CACHE PER RANK. A rank's cores come from one L3 cache where one has enough of
+them free (the one with the fewest, so that others stay whole), else from as few as
+possible (pick_cores; lscpu's CACHE column, read by the discovery; a node without it
+counts each socket as one). On the A40 nodes, an L3 per two cores, four 2-core
+simulations on one GPU gave 359 ns/day together on a cache each and 321 straddling
+two.
+
+A SINGLE SIMULATION: ONE THREAD PER CORE, UP TO 8. A preparation runs alone on its
+GPU, on --max-single cores next to it (job_fe.run's MAX_NTOMP_SINGLE, 8; USER
+2026-12-20) with one thread on each where it has that many free, else on MAX_NTOMP
+cores so, else as a rank (place_lone); --probes places the setup's probe replicas so
+for job_fe.run, all at one size, since the setup waits for the last. On the A40 nodes
+one simulation gave 199 ns/day at 8 threads on 8 cores, 158 on 4 cores of 2 threads,
+138 at 4 threads on 4 cores and 105 on 2 cores of 2, and the update cannot move to the
+GPU there (more coupled constraints than GROMACS's GPU LINCS supports), so the CPU
+sets its pace. A preparation on 8 cores holds an A40's whole share, so no rank joins
+its GPU; in the schedule simulation that never made a repeat slower, and it was
+0.3-0.7 h faster than on 4 cores.
 
 ORDER. Preparations first, then the legs, largest ladder first, each started as soon
 as it fits (first fit), a leg once its repeat is prepared; a leg whose preparation
@@ -58,7 +82,11 @@ same way, with -gpu_id. Checked on two A100 nodes (2026-12-19): a preparation, t
 seven ladders of 5 and 6 states, five at once (29 ranks; the other two waited for
 free cores and started as the first ones ended), every rank on the GPU and the
 cores it was given, across both nodes, with MPI between them; every OpenMP thread
-stayed on its cores (one mostly idle helper thread per process does not).
+stayed on its cores (one mostly idle helper thread per process does not). Checked
+on two A40 nodes (2026-12-20): the discovery found GPU 0 next to cores 0-7 and GPU 1
+next to 8-15 on both; a 6-state ladder given npt.done started one second after the
+preparation wrote it, beside the preparation; then three ladders of 5 states, 15
+ranks at once, 4 on three of the GPUs, each rank on its GPU (PCI bus id) and cores.
 
 TOPOLOGY. Read once, at start, by one --overlap --whole step with a task per node:
 the CPUs the job may use, lscpu's core and socket of each, every GPU's local CPUs
@@ -84,7 +112,7 @@ STATUS_FILE = "pack_status.gs"
 DISCOVER_SH = r'''
 h=${SLURMD_NODENAME:-$(hostname -s)}
 echo "$h allowed $(awk '/^Cpus_allowed_list/ {print $2}' /proc/self/status)"
-lscpu -p=CPU,CORE,SOCKET 2>/dev/null | grep -v '^#' | tr ',' ' ' | sed "s/^/$h cpu /"
+lscpu -p=CPU,CORE,SOCKET,CACHE 2>/dev/null | grep -v '^#' | tr ',' ' ' | sed "s/^/$h cpu /"
 nvidia-smi --query-gpu=index,pci.bus_id --format=csv,noheader 2>/dev/null \
   | while IFS=', ' read -r i b; do
       b=$(echo "$b" | tr 'A-Z' 'a-z'); b=${b: -12}
@@ -129,14 +157,18 @@ def hms(s):
 
 class Node:
   """One node: its cores (each a list of hardware thread ids, [] when unknown), its
-  GPUs (positions in its CUDA_VISIBLE_DEVICES), the GPUs next to each core, and what
-  is in use: free cores, and per GPU its ranks (load) and their cores (cload). A GPU
-  takes ranks of at most cap[g] cores together, the cores next to it (an even share
-  of the node's where none is known to be)."""
+  GPUs (positions in its CUDA_VISIBLE_DEVICES), the GPUs next to each core, the L3
+  cache of each core (group; the socket where lscpu names no cache), and what is in
+  use: free cores, and per GPU its ranks (load) and their cores (cload). A GPU takes
+  ranks of at most cap[g] cores together, the cores next to it (an even share of the
+  node's where none is known to be)."""
 
-  def __init__(self, name, index, cores, ngpu, near, tpc, known, reserve=0):
+  def __init__(self, name, index, cores, ngpu, near, tpc, known, reserve=0, group=None,
+               l3known=False):
     self.name, self.index = name, index
     self.cores, self.ngpu, self.near, self.tpc, self.known = cores, ngpu, near, tpc, known
+    self.group = group if group else [0] * len(cores)
+    self.l3known = l3known
     self.free = set(range(len(cores)))
     # Reserved: the last cores, left to the job's own processes (grompp, analysis).
     self.reserved = set(range(len(cores) - min(reserve, len(cores) - 1), len(cores)))
@@ -157,15 +189,19 @@ class Node:
     for g in range(self.ngpu):
       ks = [k for k in range(len(self.cores)) if g in self.near[k] and k not in self.reserved]
       gp.append("GPU %d%s" % (g, " next to cores %s" % ranges(ks) if self.known and ks else ""))
-    return "%s: %d cores of %d thread(s)%s, %s" % (self.name, len(self.cores), self.tpc, res,
-                                                  ", ".join(gp))
+    l3 = ""
+    if self.l3known:
+      sizes = sorted({sum(1 for x in self.group if x == g) for g in set(self.group)})
+      l3 = ", an L3 cache per %s core(s)" % "/".join(str(s) for s in sizes)
+    return "%s: %d cores of %d thread(s)%s%s, %s" % (self.name, len(self.cores), self.tpc, l3,
+                                                    res, ", ".join(gp))
 
 
 def build_nodes(names, topo_text, cpus, grain, gpus, reserve=0):
   """Nodes from the discovery output, each one it does not describe counted from SLURM
   (cpus: CPUs per node, grain: threads per core, gpus: GPUs per node); reserve cores
   of the first node are left to the job itself."""
-  per = {n: {"cpu": {}, "gpu": {}, "allowed": None, "cvd": None} for n in names}
+  per = {n: {"cpu": {}, "gpu": {}, "allowed": None, "cvd": None, "l3": {}} for n in names}
   for line in (topo_text or "").splitlines():
     f = line.split()
     if len(f) < 2 or f[0] not in per:
@@ -174,6 +210,8 @@ def build_nodes(names, topo_text, cpus, grain, gpus, reserve=0):
     try:
       if f[1] == "cpu" and len(f) >= 5:
         d["cpu"][int(f[2])] = (int(f[4]), int(f[3]))          # cpu -> (socket, core)
+        if len(f) >= 6 and f[5].split(":")[-1]:               # L1d:L1i:L2:L3 cache ids
+          d["l3"][int(f[2])] = f[5].split(":")[-1]
       elif f[1] == "gpu" and len(f) >= 3:
         d["gpu"][int(f[2])] = cpulist(f[3]) if len(f) > 3 else []
       elif f[1] == "allowed" and len(f) >= 3:
@@ -198,7 +236,12 @@ def build_nodes(names, topo_text, cpus, grain, gpus, reserve=0):
         order = sorted(d["gpu"])
       local = [set(d["gpu"].get(g, [])) for g in order]
       near = [{g for g in range(len(order)) if local[g] & set(core)} for core in cores]
-      nodes.append(Node(name, i, cores, len(order), near, tpc, True, reserve if i == 0 else 0))
+      sock = {c: sc[0] for c, sc in cpu.items()}
+      l3known = all(core[0] in d["l3"] for core in cores)
+      group = [(sock[core[0]], d["l3"][core[0]]) if l3known else (sock[core[0]],)
+               for core in cores]
+      nodes.append(Node(name, i, cores, len(order), near, tpc, True, reserve if i == 0 else 0,
+                        group, l3known))
     else:
       ncpu = cpus[i] if i < len(cpus) else (cpus[-1] if cpus else 1)
       ncore = max(1, ncpu // max(1, grain))
@@ -209,8 +252,29 @@ def build_nodes(names, topo_text, cpus, grain, gpus, reserve=0):
   return nodes
 
 
-def place(nodes, n, c, caps=True):
-  """Place n ranks of c cores each; [(node, gpu, [core])] or None (nothing taken)."""
+def pick_cores(node, cands, c):
+  """c of the free cores cands for one rank: all in one L3 cache where one holds c of
+  them (the one with the fewest, so that caches with more free cores stay whole for
+  later ranks), else from as few caches as possible. On VSC-5's A40 nodes (EPYC 7252,
+  an L3 per two cores) four 2-core simulations on one GPU gave 359 ns/day together
+  on the cores of one cache each and 321 straddling two (2026-12-20)."""
+  groups = {}
+  for k in sorted(cands):
+    groups.setdefault(node.group[k], []).append(k)
+  fit = [g for g in groups.values() if len(g) >= c]
+  if fit:
+    return min(fit, key=lambda g: (len(g), g[0]))[:c]
+  pick = []
+  for g in sorted(groups.values(), key=lambda g: (-len(g), g[0])):
+    pick += g[:c - len(pick)]
+    if len(pick) == c:
+      break
+  return sorted(pick)
+
+
+def place(nodes, n, c, caps=True, near_only=False):
+  """Place n ranks of c cores each; [(node, gpu, [core])] or None (nothing taken).
+  near_only: only on c free cores next to the GPU."""
   taken = []
   for _ in range(n):
     best = None
@@ -221,6 +285,8 @@ def place(nodes, n, c, caps=True):
         if caps and node.cload[g] + c > node.cap[g]:
           continue
         near = sorted(k for k in node.free if g in node.near[k])
+        if near_only and len(near) < c:
+          continue
         key = (node.load[g], 0 if len(near) >= c else 1, -len(near), node.index, g)
         if best is None or key < best[0]:
           best = (key, node, g, near)
@@ -228,9 +294,10 @@ def place(nodes, n, c, caps=True):
       release(taken)
       return None
     _, node, g, near = best
-    pick = near[:c]
-    if len(pick) < c:
-      pick += sorted(k for k in node.free if k not in pick)[:c - len(pick)]
+    if len(near) >= c:
+      pick = pick_cores(node, near, c)
+    else:
+      pick = near + pick_cores(node, [k for k in node.free if k not in near], c - len(near))
     node.free -= set(pick)
     node.load[g] += 1
     node.cload[g] += c
@@ -283,13 +350,14 @@ def release(taken):
       node.cload[g] -= len(pick)
 
 
-def rank_cpus(node, pick):
-  """The hardware threads of a rank, comma-separated; '-' when they are unknown."""
+def rank_cpus(node, pick, spread=False):
+  """The hardware threads of a rank, comma-separated ('-' when they are unknown):
+  every thread of its cores, or with spread the first of each (one thread per core)."""
   if isinstance(pick, tuple):
     _, k, h = pick
     core = node.cores[k]
     return str(core[h]) if node.known and h < len(core) else "-"
-  ids = [t for k in pick for t in node.cores[k]]
+  ids = [t for k in pick for t in (node.cores[k][:1] if spread else node.cores[k])]
   return ",".join(str(t) for t in ids) if node.known and ids else "-"
 
 
@@ -309,6 +377,7 @@ class Task:
     self.state, self.proc, self.placed, self.rc = "waiting", None, None, None
     self.start = self.end = None
     self.size = None                     # cores per rank, or "thread"
+    self.spread = False                  # one thread per core (a single simulation)
 
   @property
   def label(self):
@@ -320,9 +389,12 @@ class Task:
 
 
 class Packer:
-  def __init__(self, nodes, tasks, runner, max_ntomp, out=sys.stdout, poll=POLL_S):
+  def __init__(self, nodes, tasks, runner, max_ntomp, out=sys.stdout, poll=POLL_S,
+               max_single=None):
     self.nodes, self.tasks, self.runner = nodes, tasks, runner
     self.max_ntomp, self.out, self.poll = max_ntomp, out, poll
+    # A single simulation's threads at most (job_fe.run's MAX_NTOMP_SINGLE).
+    self.max_single = max(max_ntomp, max_single or max_ntomp)
     self.tpc = max(nd.tpc for nd in nodes)
     self.pref = max(1, -(-max_ntomp // self.tpc))             # cores per rank
     self.total_cores = sum(len(nd.cores) - len(nd.reserved) for nd in nodes)
@@ -367,7 +439,35 @@ class Packer:
   def threads(self, size):
     return 1 if size == "thread" else min(self.max_ntomp, size * self.tpc)
 
+  def threads_of(self, t):
+    return t.size if t.spread else self.threads(t.size)
+
+  def lone_sizes(self):
+    """The cores a single simulation is offered, largest first: max_single, then
+    MAX_NTOMP; none where cores have one thread or the cap is 1."""
+    if self.tpc < 2 or self.max_ntomp < 2:
+      return []
+    return sorted({self.max_single, self.max_ntomp}, reverse=True)
+
+  def place_lone(self, t, sizes=None):
+    """A single simulation (a preparation, a probe replica) on c cores next to its GPU,
+    one thread on each, c the first of sizes (lone_sizes) that fits there: on VSC-5's
+    A40 nodes one simulation gave 199 ns/day at 8 threads on 8 cores, 138 at 4 threads
+    on 4 cores and 105 on 2 cores of 2 threads (2026-12-20). None where no GPU has
+    that many free cores next to it."""
+    for c in (self.lone_sizes() if sizes is None else sizes):
+      pl = place(self.nodes, 1, c, near_only=True)
+      if pl:
+        t.size, t.spread = c, True
+        return pl
+    return None
+
   def try_place(self, t, running):
+    if t.kind == "prep":
+      pl = self.place_lone(t)
+      if pl:
+        return pl
+    t.spread = False
     size = self.size_for(t)
     if size == "thread":
       if running:
@@ -395,8 +495,8 @@ class Packer:
     e.update(GROSCORE_PACKED="1", CUDA_DEVICE_ORDER="PCI_BUS_ID",
              GROSCORE_PACK_HOSTS=" ".join(nd.name for nd, _, _ in t.placed),
              GROSCORE_PACK_GPUS=" ".join(str(g) for _, g, _ in t.placed),
-             GROSCORE_PACK_CPUS=" ".join(rank_cpus(nd, p) for nd, _, p in t.placed))
-    nt = str(self.threads(t.size))
+             GROSCORE_PACK_CPUS=" ".join(rank_cpus(nd, p, t.spread) for nd, _, p in t.placed))
+    nt = str(self.threads_of(t))
     if t.kind == "leg":
       e["GROSCORE_HREMD_NTOMP"] = nt
     else:
@@ -410,13 +510,14 @@ class Packer:
       t.proc = subprocess.Popen(["nice", "-n", "5", "bash", self.runner] + args,
                                 env=self.env_for(t), stdout=log, stderr=subprocess.STDOUT)
     t.state, t.start = "running", time.time()
-    size = "1 hardware thread" if t.size == "thread" else "%d core(s)" % t.size
+    size = ("1 hardware thread" if t.size == "thread" else
+            "%d core(s)%s" % (t.size, ", one thread on each" if t.spread else ""))
     prep = self.prep_of(t) if t.kind == "leg" else None
     early = (" (fe_r%d/%s is there; its preparation %s)"
              % (t.repeat, t.after, "still runs" if prep.state == "running" else prep.state)
              if prep is not None and prep.state != "done" else "")
     self.say("  start %s%s: %d rank(s) of %s, %d thread(s) each: %s -> %s"
-             % (t.label, early, t.n, size, self.threads(t.size), self.placement_text(t), t.log))
+             % (t.label, early, t.n, size, self.threads_of(t), self.placement_text(t), t.log))
 
   def finish(self, t, rc):
     t.rc, t.end = rc, time.time()
@@ -440,7 +541,7 @@ class Packer:
         f.write("# task repeat ranks threads state start end exit placement\n")
         for t in self.tasks:
           f.write("%s %d %d %s %s %s %s %s %s\n" % (
-            t.name, t.repeat, t.n, self.threads(t.size) if t.size else "-", t.state,
+            t.name, t.repeat, t.n, self.threads_of(t) if t.size else "-", t.state,
             time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t.start)) if t.start else "-",
             time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t.end)) if t.end else "-",
             "-" if t.rc is None else t.rc,
@@ -530,6 +631,36 @@ def discover(names):
     return ""
 
 
+def place_probes(pk, n):
+  """The setup's probe replicas, n single simulations at once: each on its own cores
+  next to a GPU, the GPUs taken in turn (the least loaded first). All of them alike,
+  since the setup waits for the last: one thread per core on max_single cores where
+  every replica gets that many next to its GPU (place_lone), else on MAX_NTOMP cores,
+  else all at the ranks' size, else at 1 core. Prints 'node gpu threads cpus' per
+  replica; exit 1, printing nothing, where they do not fit."""
+  tasks = [Task("prep:%d" % (i + 1)) for i in range(n)]
+  for how in [("lone", c) for c in pk.lone_sizes()] + [("rank", pk.pref), ("core", 1)]:
+    placed = []
+    for t in tasks:
+      if how[0] == "lone":
+        pl = pk.place_lone(t, [how[1]])
+      else:
+        t.spread, t.size = False, how[1]
+        pl = place(pk.nodes, 1, t.size)
+      if not pl:
+        break
+      t.placed = pl
+      placed.append(t)
+    if len(placed) == n:
+      for t in tasks:
+        nd, g, pick = t.placed[0]
+        pk.say("%s %d %d %s" % (nd.name, g, pk.threads_of(t), rank_cpus(nd, pick, t.spread)))
+      return 0
+    for t in placed:
+      release(t.placed)
+  return 1
+
+
 def main(argv=None):
   ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
   ap.add_argument("--runner", default="./job.run", help="the structure's job.run (job_fe.run)")
@@ -537,7 +668,10 @@ def main(argv=None):
   ap.add_argument("--cpus", default="", help="CPUs per node, as SLURM counts them (fallback)")
   ap.add_argument("--grain", type=int, default=1, help="threads per core (fallback)")
   ap.add_argument("--gpus", type=int, default=1, help="GPUs per node (fallback)")
-  ap.add_argument("--max-ntomp", type=int, default=4)
+  ap.add_argument("--max-ntomp", type=int, default=4, help="OpenMP threads of a ladder's rank, at most")
+  ap.add_argument("--max-single", type=int, default=0,
+                  help="OpenMP threads of a single simulation (a preparation, a probe "
+                       "replica), at most; default --max-ntomp")
   ap.add_argument("--reserve", type=int, default=int(os.environ.get("GROSCORE_PACK_RESERVE", 0)),
                   help="cores of the first node left to the job itself (default 0)")
   ap.add_argument("--task", action="append", default=[],
@@ -545,6 +679,9 @@ def main(argv=None):
   ap.add_argument("--plan", action="store_true",
                   help="print where the tasks would start if all were ready now; run nothing")
   ap.add_argument("--poll", type=float, default=float(os.environ.get("GROSCORE_PACK_POLL", POLL_S)))
+  ap.add_argument("--probes", type=int, default=0,
+                  help="print where N single simulations side by side (the setup's probe "
+                       "replicas) run, one line each: node, GPU, threads, CPUs; run nothing")
   a = ap.parse_args(argv)
   names = [x for x in a.nodes.replace(",", " ").split() if x]
   cpus = [int(x) for x in a.cpus.replace(",", " ").split() if x.isdigit()]
@@ -563,7 +700,10 @@ def main(argv=None):
   if not any(nd.ngpu for nd in nodes):
     print("fe_pack.py: no GPU in the allocation", file=sys.stderr)
     return 1
-  pk = Packer(nodes, tasks, a.runner, max(1, a.max_ntomp), poll=a.poll)
+  pk = Packer(nodes, tasks, a.runner, max(1, a.max_ntomp), poll=a.poll,
+              max_single=max(0, a.max_single))
+  if a.probes > 0:
+    return place_probes(pk, a.probes)
   pk.say("Packing %d task(s) onto %d node(s), ranks of %d core(s) (%d threads) next to their GPU:"
          % (len(tasks), len(nodes), pk.pref, pk.threads(pk.pref)))
   for nd in nodes:
@@ -581,7 +721,7 @@ def main(argv=None):
           placed.append(t)
           pk.say("  %s%s: %d rank(s), %d thread(s) each: %s"
                  % (t.label, " (beside the preparation)" if t.after else "", t.n,
-                    pk.threads(t.size), pk.placement_text(t)))
+                    pk.threads_of(t), pk.placement_text(t)))
         else:
           pk.say("  %s: %d rank(s), waits" % (t.label, t.n))
       for t in [x for x in placed if x.kind == "prep"]:

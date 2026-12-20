@@ -7,6 +7,7 @@ nodes of one allocation, and the packing run itself with a stand-in runner.
       script run on this machine parses
   [2] placement: ranks of 2 cores next to their GPU, spread evenly, at most 4 per
       A40; caps, release, the 1-core and one-thread sizes, the reserved core
+  [2b] --probes: where the setup's probe replicas run
   [3] a packing run: preparation first, legs after it, largest first, each with its
       placement in the environment and its log in fe_r<R>/; legs wait for free
       cores; a failed preparation skips its legs; exit status and pack_status.gs
@@ -45,6 +46,19 @@ def a40_topology(names):
     return "\n".join(out) + "\n"
 
 
+def a40_l3(names):
+    """The same with lscpu's CACHE column (L1d:L1i:L2:L3) as the discovery reads it on
+    those nodes (EPYC 7252): an L3 per two cores, cores 0-1, 2-3, ... of each socket."""
+    out = []
+    for line in a40_topology(names).splitlines():
+        f = line.split()
+        if f[1] == "cpu":
+            core = int(f[3])
+            line += " %d:%d:%d:%d" % (core, core, core, core // 2)
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
 def nodes_of(names, reserve=0, topo=None):
     return fp.build_nodes(names, a40_topology(names) if topo is None else topo,
                           [32] * len(names), 2, 2, reserve)
@@ -65,6 +79,13 @@ check("an A40 node: 16 cores of 2 threads, 8 next to each GPU, cap 8 cores each"
 check("  described as such", n1.describe() ==
       "n1: 16 cores of 2 thread(s), GPU 0 next to cores 0-7, GPU 1 next to cores 8-15",
       n1.describe())
+(c1,) = nodes_of(["n1"], topo=a40_l3(["n1"]))
+check("lscpu's CACHE column: an L3 per two cores, said in the description",
+      c1.l3known and c1.group[0] == c1.group[1] != c1.group[2] and c1.group[7] != c1.group[8]
+      and c1.describe() == "n1: 16 cores of 2 thread(s), an L3 cache per 2 core(s), "
+                           "GPU 0 next to cores 0-7, GPU 1 next to cores 8-15", c1.describe())
+check("  without it each socket counts as one, and nothing is said",
+      not n1.l3known and n1.group[0] == n1.group[7] != n1.group[8] and "L3" not in n1.describe())
 # CUDA_VISIBLE_DEVICES 1,0: position 0 is nvidia-smi's GPU 1, next to socket 1.
 swapped = a40_topology(["n1"]).replace("n1 cvd 0,1", "n1 cvd 1,0")
 (sw,) = nodes_of(["n1"], topo=swapped)
@@ -143,6 +164,104 @@ check("20 ranks of one thread on one node (32 threads): distinct threads, 10 per
 fp.release(th)
 check("  released", one.load == [0, 0] and len(one.free) == 16 and not one.thread_used)
 
+(c1,) = nodes_of(["n1"], topo=a40_l3(["n1"]))
+one_core = fp.place([c1], 1, 1)
+two = fp.place([c1], 3, 2)
+check("a rank keeps to one L3: after a 1-core rank on core 0, a 2-core rank on GPU 0 takes "
+      "2-3 (not 1-2); GPU 1's take 8-9, 10-11", one_core[0][2] == [0]
+      and [p for nd, g, p in two if g == 0] == [[2, 3]]
+      and [p for nd, g, p in two if g == 1] == [[8, 9], [10, 11]], [(g, p) for _, g, p in two])
+nxt = fp.place([c1], 1, 1)
+check("  and a further 1-core rank takes core 1, the half-used cache, not a whole one",
+      nxt[0][1] == 0 and nxt[0][2] == [1], nxt[0][1:])
+for x in (one_core, two, nxt):
+    fp.release(x)
+(c1,) = nodes_of(["n1"], topo=a40_l3(["n1"]))
+pk = fp.Packer([c1], [], "x", 4)
+lone = pk.place_lone(fp.Task("prep:1"))
+check("a single simulation (a preparation): 4 cores next to its GPU, one thread on each",
+      lone and len(lone) == 1 and lone[0][2] == [0, 1, 2, 3]
+      and fp.rank_cpus(c1, lone[0][2], True) == "0,1,2,3" and c1.cload[0] == 4,
+      lone and (lone[0][2], c1.cload))
+rest = fp.place([c1], 6, 2)
+check("  its GPU then takes two 2-core ranks more (4-5, 6-7), the other GPU four; no more",
+      rest and sorted(p for _, g, p in rest if g == 0) == [[4, 5], [6, 7]]
+      and sum(1 for _, g, _ in rest if g == 1) == 4 and fp.place([c1], 1, 2) is None,
+      rest and [(g, p) for _, g, p in rest])
+fp.release(rest)
+fp.release(lone)
+c1.free -= {0, 1, 2, 3, 4}
+check("  where no GPU has 4 free cores next to it: none (it then runs as a rank)",
+      pk.place_lone(fp.Task("prep:1")) is not None)
+c1.free -= {8, 9, 10, 11, 12}
+check("  (here GPU 1 still had 4; with 3 left on each, none)",
+      pk.place_lone(fp.Task("prep:1")) is None)
+(c1,) = nodes_of(["n1"], topo=a40_l3(["n1"]))
+pk = fp.Packer([c1], [], "x", 4, max_single=8)
+t8 = fp.Task("prep:1")
+lone = pk.place_lone(t8)
+check("max_single 8 (job_fe.run's MAX_NTOMP_SINGLE): a preparation takes all 8 cores next "
+      "to its GPU, one thread on each; the GPU takes no rank beside it",
+      lone and lone[0][1] == 0 and lone[0][2] == list(range(8)) and t8.size == 8 and t8.spread
+      and pk.threads_of(t8) == 8 and fp.rank_cpus(c1, lone[0][2], True) == "0,1,2,3,4,5,6,7"
+      and c1.cload[0] == 8 and all(g == 1 for _, g, _ in (fp.place([c1], 4, 2) or [(0, 0, 0)])),
+      lone and (lone[0][1:], c1.cload))
+fp.release(lone)
+c1.free -= {0, 8}
+t4 = fp.Task("prep:1")
+lone = pk.place_lone(t4)
+check("  with 7 free next to each GPU: 4 cores, one thread on each (the next size down)",
+      lone and len(lone[0][2]) == 4 and t4.size == 4 and pk.threads_of(t4) == 4, lone and lone[0][1:])
+
+print("\n[2b] --probes: the setup's probe replicas")
+with tempfile.TemporaryDirectory() as tmp:
+    def probes(names, n, topo=None, **kw):
+        p = os.path.join(tmp, "topo.txt")
+        with open(p, "w") as f:
+            f.write(topo or a40_l3(names))
+        return subprocess.run([sys.executable, PACK, "--nodes", ",".join(names), "--probes", str(n)]
+                              + [x for k, v in kw.items() for x in ("--" + k.replace("_", "-"), str(v))],
+                              env=dict(os.environ, GROSCORE_PACK_TOPOLOGY=p),
+                              capture_output=True, text=True, timeout=60)
+    r = probes(["n1", "n2"], 5)
+    lines = [l.split() for l in r.stdout.splitlines()]
+    check("5 replicas on 2 A40 nodes: one per GPU, the fifth beside the first, 4 threads on "
+          "4 cores next to its GPU each",
+          r.returncode == 0 and len(lines) == 5
+          and [(l[0], l[1]) for l in lines] == [("n1", "0"), ("n1", "1"), ("n2", "0"), ("n2", "1"),
+                                                ("n1", "0")]
+          and [l[2] for l in lines] == ["4"] * 5
+          and [l[3] for l in lines] == ["0,1,2,3", "8,9,10,11", "0,1,2,3", "8,9,10,11", "4,5,6,7"],
+          (r.returncode, r.stdout, r.stderr))
+    r = probes(["n1"], 5)
+    lines = [l.split() for l in r.stdout.splitlines()]
+    check("  on one node (16 cores): all at 2 cores of 2 threads, each on one L3, 3 + 2 per GPU",
+          r.returncode == 0 and len(lines) == 5 and all(l[2] == "4" for l in lines)
+          and sorted(l[3] for l in lines) == ["0,16,1,17", "10,26,11,27", "2,18,3,19",
+                                               "4,20,5,21", "8,24,9,25"], r.stdout)
+    r = probes(["n1"], 20)
+    check("  20 on one node: no line, exit 1 (job_fe.run then places them as before)",
+          r.returncode == 1 and r.stdout == "", (r.returncode, r.stdout))
+    r = probes(["n1", "n2"], 5, max_single=8)
+    lines = [l.split() for l in r.stdout.splitlines()]
+    check("  max_single 8 on 2 nodes (4 GPUs for 5): all of them at 4 threads on 4 cores, "
+          "as without, since the setup waits for the last",
+          r.returncode == 0 and len(lines) == 5 and all(l[2] == "4" for l in lines)
+          and [l[3] for l in lines] == ["0,1,2,3", "8,9,10,11", "0,1,2,3", "8,9,10,11", "4,5,6,7"],
+          r.stdout)
+    r = probes(["n1", "n2", "n3"], 5, max_single=8)
+    lines = [l.split() for l in r.stdout.splitlines()]
+    check("  max_single 8 on 3 nodes: one per GPU, 8 threads on its 8 cores each",
+          r.returncode == 0 and len(lines) == 5 and all(l[2] == "8" for l in lines)
+          and [(l[0], l[1]) for l in lines] == [("n1", "0"), ("n1", "1"), ("n2", "0"),
+                                                ("n2", "1"), ("n3", "0")]
+          and [l[3] for l in lines] == ["0,1,2,3,4,5,6,7", "8,9,10,11,12,13,14,15"] * 2
+          + ["0,1,2,3,4,5,6,7"], r.stdout)
+    r = probes(["n1", "n2"], 5, max_ntomp=2)
+    lines = [l.split() for l in r.stdout.splitlines()]
+    check("  MAX_NTOMP 2: 2 threads on 2 cores each", r.returncode == 0
+          and all(l[2] == "2" and len(l[3].split(",")) == 2 for l in lines), r.stdout)
+
 print("\n[3] a packing run with a stand-in runner")
 RUNNER = r"""#!/bin/bash
 # Stand-in for job_fe.run --prep R / --leg NAME R: records what it was given. A
@@ -214,7 +333,8 @@ with tempfile.TemporaryDirectory() as tmp:
     check("  the log: the nodes, then where each task starts and that it ended",
           "Packing 5 task(s) onto 2 node(s), ranks of 2 core(s) (4 threads) next to their GPU:"
           in r.stdout and "  n1: 16 cores of 2 thread(s), GPU 0 next to cores 0-7" in r.stdout
-          and "  start prep r1: 1 rank(s) of 2 core(s), 4 thread(s) each: n1 GPU 0 x1 -> "
+          and "  start prep r1: 1 rank(s) of 4 core(s), one thread on each, 4 thread(s) each: "
+              "n1 GPU 0 x1 -> "
               "fe_r1/prep.out" in r.stdout
           and "  start leg unbindI r1: 12 rank(s) of 2 core(s), 4 thread(s) each: n1 GPU 0 x3, "
               "n1 GPU 1 x3, n2 GPU 0 x3, n2 GPU 1 x3 -> fe_r1/unbindI.out" in r.stdout
@@ -234,9 +354,9 @@ with tempfile.TemporaryDirectory() as tmp:
           and all(len(c.split(",")) == 4 for c in cpus)
           and len({(h, c) for h, c in zip(hosts, cpus)}) == 12, e)
     p = env_of(s, 1, "prep")
-    check("  the preparation's: GROSCORE_NT=4, one host, GPU and CPU set",
+    check("  the preparation's: GROSCORE_NT=4, one host, GPU, one thread on each of 4 cores",
           p["args"].startswith("--prep 1 PACKED=1 order=PCI_BUS_ID NT=4 HNT=")
-          and p["hosts"] == "n1" and p["gpus"] == "0" and p["cpus"] == "0,16,1,17", p)
+          and p["hosts"] == "n1" and p["gpus"] == "0" and p["cpus"] == "0,1,2,3", p)
     st = [l.split() for l in open(os.path.join(s, "pack_status.gs")) if not l.startswith("#")]
     check("pack_status.gs: every task done, exit 0, with its placement",
           len(st) == 5 and all(x[4] == "done" and x[7] == "0" for x in st)

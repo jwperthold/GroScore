@@ -1172,7 +1172,7 @@ with tempfile.TemporaryDirectory() as tmp:
           r.returncode == 0 and nt == 4, (nt, note))
 
     # -----------------------------------------------------------------------
-    print("\n[14] the probe replicas run side by side, at most 4 OpenMP threads each")
+    print("\n[14] the probe replicas run side by side; a single simulation at most 8 threads")
     s14 = sb.struct("S14")
     r = sb.job(s14, ("--setup",), GROSCORE_JOB_THREADS="12", GROSCORE_NT="12")
     g = sb.gmx()
@@ -1185,8 +1185,9 @@ with tempfile.TemporaryDirectory() as tmp:
           "of the 12 CPU thread(s) the local runner granted" % (P.N_PROBES, P.N_PROBES) in r.stdout,
           [l for l in r.stdout.splitlines() if "Probe replicas" in l])
     em = [l for l in g if l.startswith("mdrun") and "-deffnm emin" in l]
-    check("  a single mdrun (the minimisations) of a job given 12 threads runs -ntomp 4",
-          em and all("-ntmpi 1 -ntomp 4 " in l for l in em), em)
+    check("  a single mdrun (the minimisations) of a job given 12 threads runs -ntomp 8 "
+          "(MAX_NTOMP_SINGLE)",
+          em and all("-ntmpi 1 -ntomp 8 " in l for l in em), em)
     check("  each replica's output is in its own probe<rep>.out",
           all(os.path.isfile(os.path.join(s14, "probe%d.out" % k)) for k in range(1, P.N_PROBES + 1)),
           sorted(f for f in os.listdir(s14) if f.startswith("probe")))
@@ -1200,6 +1201,22 @@ with tempfile.TemporaryDirectory() as tmp:
           "minimisation runs -ntomp 1",
           r.returncode == 0 and len(npt) == P.N_PROBES and em
           and all("-ntmpi 1 -ntomp 1 " in l for l in npt + em), (npt, em))
+    s14d = sb.struct("S14d")
+    r = sb.job(s14d, ("--setup",), GROSCORE_JOB_THREADS="40", GROSCORE_NT="12",
+               GROSCORE_MAX_NTOMP="4")
+    g = sb.gmx()
+    npt = [l for l in g if l.startswith("mdrun") and "-deffnm npt_probe" in l]
+    em = [l for l in g if l.startswith("mdrun") and "-deffnm emin" in l]
+    check("GROSCORE_MAX_NTOMP=4 (what the local runner hands every job): 40 threads for %d "
+          "replicas run -ntomp 4 each, a minimisation given 12 runs -ntomp 4" % P.N_PROBES,
+          r.returncode == 0 and len(npt) == P.N_PROBES and em
+          and all("-ntmpi 1 -ntomp 4 " in l for l in npt + em), (npt, em))
+    s14e = sb.struct("S14e")
+    r = sb.job(s14e, ("--setup",), GROSCORE_JOB_THREADS="64", GROSCORE_NT="12")
+    npt = [l for l in sb.gmx() if l.startswith("mdrun") and "-deffnm npt_probe" in l]
+    check("  without it, 64 threads for %d replicas: -ntomp 8 each, never more" % P.N_PROBES,
+          r.returncode == 0 and len(npt) == P.N_PROBES
+          and all("-ntmpi 1 -ntomp 8 " in l for l in npt), npt)
 
     s14b = sb.struct("S14b")
     sb.reset_logs()
@@ -1514,7 +1531,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ok = r.returncode == 0
     for k, (node, gpu) in want.items():
         md, via = pr[k]
-        ok = ok and md is not None and "-ntmpi 1 -ntomp 4 -gpu_id %d -pin off " % gpu in md
+        ok = ok and md is not None and "-ntmpi 1 -ntomp 8 -gpu_id %d -pin off " % gpu in md
         if node == "n1":
             ok = ok and via is None
         else:
@@ -1522,12 +1539,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 "srun c=unset --overlap --nodes=1 --ntasks=1 --nodelist=n2 --cpus-per-task=32 "
                 "--cpu-bind=none --mpi=none timeout -s 9 600m gmx mdrun ")
     check("2 nodes x 2 GPUs: probes 1, 3, 5 here on GPU 0, 1, 0; 2 and 4 on n2 through "
-          "srun --overlap with all its CPUs; 4 threads each", ok, (r.returncode, pr))
+          "srun --overlap with all its CPUs; 8 threads each (32 CPUs a node, unpinned: "
+          "no packer here)", ok, (r.returncode, pr))
     check("  and the log says where each one runs",
-          "Probe replicas side by side over the allocation's GPUs: 1 on n1 GPU 0 (4 thread(s)), "
-          "2 on n2 GPU 0 (4 thread(s)), 3 on n1 GPU 1 (4 thread(s)), 4 on n2 GPU 1 (4 thread(s)), "
-          "5 on n1 GPU 0 (4 thread(s))" in r.stdout
-          and "on n2, 4 OpenMP thread(s), -gpu_id 0 -pin off" in open(os.path.join(s16p, "probe2.out")).read(),
+          "Probe replicas side by side over the allocation's GPUs: 1 on n1 GPU 0 (8 thread(s)), "
+          "2 on n2 GPU 0 (8 thread(s)), 3 on n1 GPU 1 (8 thread(s)), 4 on n2 GPU 1 (8 thread(s)), "
+          "5 on n1 GPU 0 (8 thread(s))" in r.stdout
+          and "on n2, 8 OpenMP thread(s), -gpu_id 0 -pin off" in open(os.path.join(s16p, "probe2.out")).read(),
           [l for l in r.stdout.splitlines() if "Probe replicas" in l])
 
     s16q = sb.struct("S16q")
@@ -1723,11 +1741,35 @@ with tempfile.TemporaryDirectory() as tmp:
           (member.get("S17L/fe_r1/prep.out", "")[-300:], member.get("S17L/fe_r1/bound.out", "")[-300:]))
     legs = [l for l in sb.gmx() if l.startswith("srun ") and "-multidir" in l]
     check("  every ladder launched placed (--overlap --whole -m arbitrary), the preparation "
-          "pinned on n1",
+          "pinned on n1, one thread on each of the 8 cores next to GPU 0, -ntomp 8",
           len(legs) == len(LAM) and all(" --overlap --whole -m arbitrary " in l for l in legs)
           and any(l.startswith("srun c=unset --overlap --whole --nodes=1 --ntasks=1 --nodelist=n1 "
-                               "--cpu-bind=none --mpi=none taskset -c 0,16,1,17 ") for l in sb.gmx()),
+                               "--cpu-bind=none --mpi=none taskset -c 0,1,2,3,4,5,6,7 timeout -s 9 ")
+                  and " -ntomp 8 -gpu_id 0 " in l for l in sb.gmx()),
           legs[:2])
+    g = sb.gmx()
+    probe = {k: [l for l in g if "-deffnm npt_probe%d" % k in l and l.startswith(("taskset", "srun"))]
+             for k in range(1, P.N_PROBES + 1)}
+    want = {1: ("n1", 0, "0,1,2,3"), 2: ("n1", 1, "8,9,10,11"), 3: ("n2", 0, "0,1,2,3"),
+            4: ("n2", 1, "8,9,10,11"), 5: ("n1", 0, "4,5,6,7")}
+    ok = True
+    for k, (node, gpu, cp) in want.items():
+        tail = "taskset -c %s timeout -s 9 600m gmx mdrun -ntmpi 1 -ntomp 4 -gpu_id %d -pin off " % (cp, gpu)
+        if node == "n1":
+            ok = ok and any(l.startswith(tail) for l in probe[k])
+        else:
+            ok = ok and any(l.startswith("srun c=unset --overlap --nodes=1 --ntasks=1 --nodelist=n2 "
+                                         "--cpus-per-task=32 --cpu-bind=none --mpi=none " + tail)
+                            for l in probe[k])
+    check("  the setup's probe replicas placed by fe_pack.py --probes: one per GPU, the fifth "
+          "beside the first, each pinned to 4 cores next to its GPU, one thread on each (5 for "
+          "4 GPUs: not 8, since the setup waits for the last)",
+          ok and "Probe replicas side by side over the allocation's GPUs: 1 on n1 GPU 0 (4 thread(s) "
+          "on CPUs 0,1,2,3), 2 on n1 GPU 1 (4 thread(s) on CPUs 8,9,10,11), 3 on n2 GPU 0 "
+          "(4 thread(s) on CPUs 0,1,2,3), 4 on n2 GPU 1 (4 thread(s) on CPUs 8,9,10,11), "
+          "5 on n1 GPU 0 (4 thread(s) on CPUs 4,5,6,7)" in r.stdout
+          and "Placed by utils/fe_pack.py: each on cores next to its GPU, pinned." in r.stdout,
+          (probe, [l for l in r.stdout.splitlines() if "Probe replicas" in l]))
     s17m = crafted(sb, "S17M", proto=WANT_ID, prepared=True, runs="A 2 1 amber19sb_opc3 1")
     touch(s17m, "lambda_schedule.gs", text=sched)
     for l in ["bound"] + STAGES:
