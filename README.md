@@ -146,7 +146,7 @@ python ../groscore.py
 - `-ff, --forcefield` - Force field: `amber19sb_opc3` (default), `amber19sb_opc`, `gromos54a8`, `gromos54a8_rf` (GROMOS 54A8 with its reaction field), or `charmm36`
 - `--no-cutout` - Simulate the full protein structure (slower; the interface cutout is the default)
 - `--no-ligand-param` - Run without small-molecule ligands: none is parametrized, and each is left out of the topology and named in the job log. With AMBER19SB, modified amino acids are then replaced by their parent residues, and covalently bonded glycans are not fused: they are left out and named like the other ligands. Without this option, a CHARMM36 or GROMOS 54A8 run (no ligand parametrization) stops every structure with a ligand in the simulated region as `LIGAND_FAIL`, with one line per ligand in `ligand_failed.gs` (`... not parametrised: force field <ff> has no ligand parametrisation; pass --no-ligand-param to run without ligands`)
-- `--slurm` - SLURM template name from `slurm/` directory (default: `workstation`). Templates are plain `#SBATCH`-prefixed shell scripts; ship with `slurm/workstation.sh` (single workstation), `slurm/vsc5.sh` (VSC-5 cluster), and `slurm/vsc5_fe_a40x4.sh` and `slurm/vsc5_fe_a40x12.sh` (GroScore-FE `--sequential` on two or six A40 nodes). To target a different system, drop a new `<name>.sh` template into `slurm/` and pass `--slurm <name>`.
+- `--slurm` - SLURM template name from `slurm/` directory (default: `workstation`). Templates are plain `#SBATCH`-prefixed shell scripts; ship with `slurm/workstation.sh` (single workstation), `slurm/vsc5.sh` (VSC-5 cluster), and `slurm/vsc5_fe_a40x4.sh`, `slurm/vsc5_fe_a40x6.sh` and `slurm/vsc5_fe_a40x12.sh` (GroScore-FE `--sequential` on two, three or six A40 nodes). To target a different system, drop a new `<name>.sh` template into `slurm/` and pass `--slurm <name>`.
 - `--run-local` - Run the jobs on this machine, spread over the local GPUs. Requires `--ngpus`. See [Running Without SLURM](#running-without-slurm-single-multi-gpu-workstation)
 - `--ngpus N` - Number of GPUs to distribute local jobs over (mandatory with `--run-local`)
 - `--jobs-per-gpu N` - Concurrent jobs per GPU in local mode (default: 8; `0` starts every job at once)
@@ -516,6 +516,7 @@ allocation:
 
 ```bash
 python groscore_fe.py --sequential --slurm vsc5_fe_a40x4    # 2 nodes, 4 A40s
+python groscore_fe.py --sequential --slurm vsc5_fe_a40x6    # 3 nodes, 6 A40s
 python groscore_fe.py --sequential --slurm vsc5_fe_a40x12   # 6 nodes, 12 A40s
 ```
 

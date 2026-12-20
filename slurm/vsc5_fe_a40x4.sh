@@ -24,8 +24,9 @@
 # ladder starting as soon as it fits. Estimated for one repeat (a simulation of the
 # schedule on the throughputs measured on these nodes, 2026-12-20): the setup about
 # 4.5 h (its five 20 ns probe replicas), then 28 to 36 h by the size of the bound
-# ladder (6 to 32 states). The fewest node-hours per structure; for a result within
-# a day, vsc5_fe_a40x12.sh.
+# ladder (6 to 32 states). Few node-hours per structure; three nodes
+# (vsc5_fe_a40x6.sh) take fewer for a small bound ladder, and for a result within a
+# day, vsc5_fe_a40x12.sh.
 #
 # GROMACS: the build with pull-coordN-initB (gitlab.com/jwperthold/gromacs
 # 6bec5a46ce0f) in /gpfs/data/fs72111/perthold/software/gromacs-2027-initB, gmx

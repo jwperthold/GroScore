@@ -24,9 +24,10 @@
 # schedule on the throughputs measured on these nodes, 2026-12-20): the setup about
 # 3 h (its five 20 ns probe replicas, 7 of the 12 GPUs idle meanwhile), then 11.5 to
 # 12.5 h by the size of the bound ladder (6 to 32 states), about 90 node-hours in all
-# against 65 to 80 on two nodes (vsc5_fe_a40x4.sh, 33 to 41 h). More nodes buy
-# little: 8 nodes 11 to 11.5 h, 12 nodes about 6.7 h, at 110 to 120 node-hours. Six
-# nodes of the a40x2 QOS's 30 (60 GPUs) run five structures at a time.
+# against 65 to 80 on two nodes (vsc5_fe_a40x4.sh, 33 to 41 h) and 60 to 90 on three
+# (vsc5_fe_a40x6.sh, 21 to 29.5 h). More nodes buy little: 8 nodes 11 to 11.5 h, 12
+# nodes about 6.7 h, at 110 to 120 node-hours. Six nodes of the a40x2 QOS's 30 (60
+# GPUs) run five structures at a time.
 #
 # GROMACS: the build with pull-coordN-initB (gitlab.com/jwperthold/gromacs
 # 6bec5a46ce0f) in /gpfs/data/fs72111/perthold/software/gromacs-2027-initB, gmx
