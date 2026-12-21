@@ -1248,7 +1248,7 @@ with open('$CUTOUT_PDB', 'w') as f:
       # No OK here any more: it is written once the restraint set exists, below.
       # Written here, before solvation, it turned every later failure of the setup
       # into an OK followed by DISRES_FAIL (scorer SCORER-6).
-      echo "after equilibration no entangled loops were found."
+      echo "after vacuum minimisation no entangled loops were found."
       if [[ ! -f box.gro ]]; then
         gmx editconf -f emin_vac.gro -o box.gro -bt dodecahedron -d 1.5
       fi

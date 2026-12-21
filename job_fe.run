@@ -1925,7 +1925,7 @@ with open('$CUTOUT_PDB', 'w') as f:
     fi
     et=$(python3 ../../utils/check_entangledloops.py -f emin_vac.gro -m chain_map.gs)
     if [[ "$et" == "0" ]]; then
-      echo "after equilibration no entangled loops were found."
+      echo "after vacuum minimisation no entangled loops were found."
       echo $STRUCT_ID "OK" >> ../results_0.gs
 
       # ===== PROBE PASS: equilibrate small, measure, then size the real box =====

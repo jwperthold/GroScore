@@ -25,7 +25,7 @@ GroScore estimates binding affinities between protein pairs using short steered 
 - **Cutout Mode** - Choose between interface-only (faster, default) or full-protein simulations
 - **Elastic Network Restraints** - Maintains protein stability when simulating only interface-proximal atoms (within a distance cutoff) for faster computation
 - **Smart Fragment Handling** - Chain break detection, small gap filling (< 4 residues), minimum fragment size enforcement, isolated cap removal, and chain boundary protection
-- **Structure Validation** - Built-in checks for broken loops and topological knots
+- **Structure Validation** - Built-in checks for broken loops and for a chain of one protein threaded through a loop of the other
 - **Rebinding QC** - Every cycle is checked for whether the push leg actually restored the original complex; structures that did not re-bind are flagged in the score files
 
 ## Requirements
@@ -829,7 +829,7 @@ GroScore/
     ├── fix_topol_intermolecular.py  # Fix topology after solvation/genion
     ├── retype_ions.py               # Crystal ions get the water model's Li/Merz types (Mg2+_opc3 under OPC3)
     ├── check_brokenloop.py          # Loop connectivity validation
-    ├── check_entangledloops.py      # Topological knot detection
+    ├── check_entangledloops.py      # Chain of one protein through a loop of the other
     ├── make_cutout.py               # Interface region extraction
     ├── make_disres_en.py            # Distance restraints & elastic network
     ├── integrate.py                 # Force curve integration
@@ -855,7 +855,7 @@ Only the last status line of a structure in `results_0.gs` counts. Any other sta
 
 **BROKEN status**: Protein loop connectivity failed validation. Check your input structure for missing residues or chain breaks.
 
-**ENTANGLED status**: Topological knots detected. The protein structure may have threading artifacts that would invalidate pulling simulations. Neither `groscore.py --restart` nor `groscore_fe.py --restart` submits such a structure again, since its job would check the same minimised frame and find the same; each names it under `NOT SUBMITTED`. To submit one again on purpose, after changing or removing its setup files, append the line `<ID> SETUP_RUNNING` to `results_0.gs`.
+**ENTANGLED status**: a chain of one protein runs through a closed loop of the other in the minimised vacuum frame (`emin_vac.gro`), so the two cannot come apart without breaking a chain and the pulling would measure the threading. `check_entangledloops.py` closes every stretch of at least 10 CA steps whose ends are within 1.5 nm, and no further apart than half the stretch's reach from its own end, into a loop and takes its Gauss linking number with the other protein's CA chain (about 1 for a chain through the loop, about 0 beside it; entangled above 0.6); the job log names the loop, its mouth and its reach. The 1.5 nm mouth is deliberate: a chain cannot pass a gap that narrow, and it refuses wide-mouthed rings that a 0.9 nm closure let through. Neither `groscore.py --restart` nor `groscore_fe.py --restart` submits such a structure again, since its job would check the same minimised frame and find the same; each names it under `NOT SUBMITTED`. To submit one again on purpose, after changing or removing its setup files, append the line `<ID> SETUP_RUNNING` to `results_0.gs`.
 
 **SETUP_RUNNING status**: A setup is in progress, or was interrupted (resubmit with `--restart`). It is not a failure. `groscore.py` does not score the structure until the setup ends in `OK` and writes `SETUP_RUNNING` in place of its score; `groscore_fe.py` scores the repeats the structure already has, or lists it as `PENDING`.
 

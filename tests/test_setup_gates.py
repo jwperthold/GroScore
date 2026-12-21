@@ -15,8 +15,17 @@ Pinned here on synthetic frames (CA 0.38 nm apart, N and C 0.15 nm off each CA):
      A continuous chain followed by a Ca2+ ion 0.80 nm on and 0.30 nm from the
      other protein prints 0 (v1.4: 1, the ion read as the next CA).
   2. check_entangledloops: two chains, each carrying a 12-CA ring of radius 0.6
-     nm, rings interlocked (the gate's linking number 1.195) print 1, also when
-     10002 atoms come first (v1.4: 0 there); rings 2.6 nm apart print 0.
+     nm, rings interlocked print 1, also when 10002 atoms come first (v1.4: 0
+     there); rings 2.6 nm apart print 0. Since 2026-12-21 the gate takes the exact
+     Gauss linking number of every closed loop (10 or more CA steps, ends within
+     1.5 nm and at most half the loop's reach from its own end) with the other
+     protein's chain: a 30-step loop of A that an open, straight chain of B runs
+     through prints 1 (the gate before then summed partial integrals over 5-20 CA
+     threads and passed such a structure, 0.97), as does a chain through a U whose
+     ends are 1.1 nm apart. The same chain crossing the loop's plane 0.4 nm outside
+     its rim prints 0; so do a U with a 1.9 nm mouth, over the closure, and a
+     12-step ring with a 1.3 nm gap, which is a C rather than an O (its mouth is
+     0.67 of its reach). stderr names the threaded loop, its mouth and its reach.
   3. Both: a missing frame and a side without CA atoms print 2 and exit 1 (v1.4:
      0, exit 0).
 
@@ -127,6 +136,54 @@ def ring_frame(dx, filler=0):
     return f
 
 
+def loop_frame(offset=0.0, mouth=None):
+    """Side A: a 30-step loop, a circle of radius 0.95 nm in the xy plane closed by
+    CA 0 and CA 30 0.35 nm apart, with 4-CA tails; or, with mouth, a U whose arms
+    end mouth nm apart. Side B: a straight 25-CA chain along z through the loop's
+    centre, or offset nm further out in x (0.95 + 0.4: outside the rim), or for
+    the U between its arms near their ends."""
+    f = Frame()
+    c = np.array([5.0, 5.0, 5.0])
+    if mouth is None:
+        r, gap = 0.95, 0.35
+        a0 = 2 * math.asin(gap / (2 * r)) / 2           # half the angle the gap spans
+        angs = np.linspace(a0, 2 * math.pi - a0, 31)
+        pts = [c + r * np.array([math.cos(a), math.sin(a), 0.0]) for a in angs]
+        t0, t1 = pts[0], pts[-1]
+        pts = [t0 + np.array([0.38 * (4 - i), 0.0, 0.3 * (4 - i)]) for i in range(4)] + pts + \
+              [t1 + np.array([0.38 * (i + 1), 0.0, -0.3 * (i + 1)]) for i in range(4)]
+        bx = c + np.array([offset, 0.0, 0.0])
+    else:
+        r = mouth / 2.0                                  # semicircle, then two straight arms
+        arc = [c + r * np.array([math.cos(a), math.sin(a), 0.0])
+               for a in np.linspace(math.pi / 2, 3 * math.pi / 2, 6)]
+        arm = 8
+        up = [arc[0] + np.array([0.38 * (arm - i), 0.0, 0.0]) for i in range(arm)]
+        down = [arc[-1] + np.array([0.38 * (i + 1), 0.0, 0.0]) for i in range(arm)]
+        pts = up + arc + down
+        bx = c + np.array([0.38 * arm - 0.2, 0.0, 0.0])
+    for p in pts:
+        f.residue("A", tuple(np.round(p, 3)))
+    for k in range(25):
+        f.residue("B", tuple(np.round(bx + np.array([0.0, 0.0, 0.38 * (k - 12)]), 3)))
+    return f
+
+
+def gap_ring_frame(r=0.95, n=13):
+    """Side A: a near-closed ring of n CA on a circle of radius r (0.38 nm steps),
+    its gap the rest of the circle; a C, not an O, when the gap is a good part of
+    how far the ring reaches. Side B: a straight chain through the ring's axis."""
+    f = Frame()
+    c = np.array([5.0, 5.0, 5.0])
+    step = 2 * math.asin(0.19 / r)
+    for k in range(n):
+        a = step * k
+        f.residue("A", tuple(np.round(c + r * np.array([math.cos(a), math.sin(a), 0.0]), 3)))
+    for k in range(25):
+        f.residue("B", tuple(np.round(c + np.array([0.0, 0.0, 0.38 * (k - 12)]), 3)))
+    return f
+
+
 def main():
     for s in (BROKEN, ENTANGLED):
         if not os.path.isfile(s):
@@ -153,6 +210,21 @@ def main():
               (out, rc) == ("1", 0) and len(f.atoms) > 10000, "%r rc %d %s" % (out, rc, err))
         out, rc, err = gate(ENTANGLED, *ring_frame(2.6).write(d, "e3"))
         check("[2] rings 2.6 nm apart: prints 0", (out, rc) == ("0", 0), "%r rc %d %s" % (out, rc, err))
+        out, rc, err = gate(ENTANGLED, *loop_frame().write(d, "e4"))
+        check("[2] open chain of B through a 30-step loop of A: prints 1", (out, rc) == ("1", 0), "%r rc %d %s" % (out, rc, err))
+        check("[2] ... stderr names the loop of A and a linking number near 1",
+              "loop of A" in err and any(("linking %.2f" % v) in err for v in np.arange(0.85, 1.06, 0.01)), err)
+        out, rc, err = gate(ENTANGLED, *loop_frame(offset=1.35).write(d, "e5"))
+        check("[2] the chain 0.4 nm outside the loop's rim: prints 0", (out, rc) == ("0", 0), "%r rc %d %s" % (out, rc, err))
+        out, rc, err = gate(ENTANGLED, *loop_frame(mouth=1.1).write(d, "e6"))
+        check("[2] the chain through a U whose ends are 1.1 nm apart: prints 1 (a wide mouth still holds)",
+              (out, rc) == ("1", 0), "%r rc %d %s" % (out, rc, err))
+        out, rc, err = gate(ENTANGLED, *loop_frame(mouth=1.9).write(d, "e7"))
+        check("[2] the same U with a 1.9 nm mouth (over LOOP_CLOSE): prints 0, no closed loop",
+              (out, rc) == ("0", 0) and "no closed loop" in err, "%r rc %d %s" % (out, rc, err))
+        out, rc, err = gate(ENTANGLED, *gap_ring_frame().write(d, "e8"))
+        check("[2] a chain through a 12-step ring whose gap is 1.3 nm (a C): prints 0, no closed loop",
+              (out, rc) == ("0", 0) and "no closed loop" in err, "%r rc %d %s" % (out, rc, err))
 
         print("[3] failures print 2 and exit 1")
         g, cm = broken_frame().write(d, "f1")
