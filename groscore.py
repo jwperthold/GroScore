@@ -639,8 +639,21 @@ if args.restart or not os.path.isfile("results_0.gs"):
     print("Error: job.run not found in %s"%script_dir)
     exit(1)
   live = []  # struct_map indices of the structures submitted: a directory, or an archive given the current job.run
+  # A --restart submits no structure whose last stage-0 status is ENTANGLED (USER
+  # 2026-12-21), as groscore_fe.py holds it back: job.run found its proteins'
+  # chains entangled on emin_vac.gro, and every new job checks that same frame
+  # again, finds the same and exits, a job for nothing. It is left untouched (no
+  # job.run copied); a structure that no longer exists is NODIR as before. A line
+  # '<ID> SETUP_RUNNING' appended to results_0.gs submits it again.
+  stage0_last = read_status("results_0.gs")[0] if args.restart else {}
+  entangled = []
   i = 0
   while i < numstructs:
+    if stage0_last.get(structids[i]) == "ENTANGLED" and (
+        os.path.exists("./%s"%structids[i]) or os.path.isfile("./%s.tar.gz"%structids[i])):
+      entangled.append(structids[i])
+      i += 1
+      continue
     if os.path.exists("./%s"%structids[i]):
       live.append(i)
       print("Setting up %s."%structids[i])
@@ -697,6 +710,15 @@ if args.restart or not os.path.isfile("results_0.gs"):
       f.write("%s NODIR\n"%structids[i])
       f.close()
     i += 1
+  if entangled:
+    print("NOT SUBMITTED: %d structure%s whose last stage-0 status is ENTANGLED, left untouched:"
+          % (len(entangled), "" if len(entangled) == 1 else "s"))
+    for sid in entangled:
+      print("    %s" % sid)
+    print("  job.run found the two proteins' chains entangled (check_entangledloops.py on "
+          "emin_vac.gro), which a new job would find again on the same frame. To submit one "
+          "again on purpose (after changing or removing its setup files), append the line "
+          "'<ID> SETUP_RUNNING' to results_0.gs and run this again.")
   # How many cycles the jobs run in total. job.run takes GROSCORE_NUMCYCLES over
   # the count in run.gs, which --restart never rewrites and which an archived
   # structure keeps inside its tarball, so this is what lets '-n <more> --restart'

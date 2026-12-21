@@ -35,6 +35,10 @@ lenses of the v1.4 audit, every one reproduced by a verifier).
   [6] --restart without --slurm uses the previous submission's template: its marker
       line, or the template its header starts with; a header matching none stops the
       restart before anything is set up (v1.5: the workstation template).
+  [7] --restart submits no structure whose last stage-0 status is ENTANGLED (its
+      job would check the same emin_vac.gro and exit), leaves it untouched and says
+      so; one whose last line is a later SETUP_RUNNING or OK is submitted, and a
+      missing one is still NODIR (USER 2026-12-21).
 
 Every expected number is written out, never computed from the code under test.
 
@@ -412,6 +416,51 @@ r = run_groscore(run, "-n", "2", "--restart", "--slurm", "nosuch", env=env)
 check("a mistyped --slurm: exit 1 before any structure is set up",
       r.returncode == 1 and "SLURM template not found: slurm/nosuch.sh" in r.stdout
       and not os.path.isfile(os.path.join(run, "S1", "job.run")), (r.returncode, r.stdout[-300:]))
+shutil.rmtree(d, ignore_errors=True)
+
+print("\n[7] --restart skips a structure whose last stage-0 status is ENTANGLED")
+d = tempfile.mkdtemp(prefix="cls_ent_")
+fake = os.path.join(d, ".fakebin")
+write(os.path.join(fake, "sbatch"), '#!/bin/bash\necho "$*" >> "$SBATCH_LOG"\n')
+os.chmod(os.path.join(fake, "sbatch"), 0o755)
+env = dict(os.environ, PATH=fake + ":" + os.environ["PATH"], SBATCH_LOG=os.path.join(d, "sbatch.log"))
+run = os.path.join(d, "run")
+write(os.path.join(run, "sp.gs"), "S1\tB\nENT\tB\nAGAIN\tB\nWAS\tB\nLOST\tB\n")
+for s in ("S1", "ENT", "AGAIN", "WAS"):
+    write(os.path.join(run, s, "input.pdb"), "END\n")
+    write(os.path.join(run, s, "run.gs"), "B 4 1 amber19sb_opc3 1\n")
+write(os.path.join(run, "results_0.gs"), "# stage 0\nS1 OK\nENT OK\nENT ENTANGLED\n"
+      "AGAIN ENTANGLED\nAGAIN SETUP_RUNNING\nWAS ENTANGLED\nWAS OK\nLOST ENTANGLED\n")
+r = run_groscore(run, "-n", "2", "--restart", "--slurm", "workstation", env=env)
+sub = open(os.path.join(run, "array_submit.run")).read() if \
+    os.path.isfile(os.path.join(run, "array_submit.run")) else ""
+check("ENTANGLED last: not submitted; S1 (OK), AGAIN (SETUP_RUNNING after it) and WAS "
+      "(OK after it) are (array 0,2-3)", r.returncode == 0 and "#SBATCH --array=0,2-3\n" in sub,
+      ([l for l in sub.splitlines() if "--array" in l], r.stdout[-500:]))
+check("  ENT left untouched: no job.run copied into it",
+      not os.path.exists(os.path.join(run, "ENT", "job.run"))
+      and os.path.isfile(os.path.join(run, "S1", "job.run")))
+check("  the log names it and says how to submit it again",
+      "NOT SUBMITTED: 1 structure whose last stage-0 status is ENTANGLED, left untouched:\n    ENT\n"
+      in r.stdout and "append the line '<ID> SETUP_RUNNING' to results_0.gs" in r.stdout, r.stdout[-500:])
+check("  LOST (ENTANGLED, but its directory is gone) is recorded NODIR as before",
+      open(os.path.join(run, "results_0.gs")).read().endswith("LOST NODIR\n"))
+check("  and ENT still reads ENTANGLED in the score files",
+      any(l.split()[:2] == ["ENT", "ENTANGLED"] for l in open(os.path.join(run, "scores_avg.gs"))),
+      open(os.path.join(run, "scores_avg.gs")).read()[-400:])
+os.remove(os.path.join(run, "array_submit.run"))
+shutil.rmtree(os.path.join(run, "ENT"))
+write(os.path.join(d, "ENT_src", "ENT", "run.gs"), "B 4 1 amber19sb_opc3 1\n")
+with tarfile.open(os.path.join(run, "ENT.tar.gz"), "w:gz") as tt:
+    tt.add(os.path.join(d, "ENT_src", "ENT"), arcname="ENT")
+r = run_groscore(run, "-n", "2", "--restart", "--inject-job-run", "--slurm", "workstation", env=env)
+sub = open(os.path.join(run, "array_submit.run")).read() if \
+    os.path.isfile(os.path.join(run, "array_submit.run")) else ""
+with tarfile.open(os.path.join(run, "ENT.tar.gz")) as tt:
+    injected = [n for n in tt.getnames() if n.endswith("job.run")]
+check("  archived as ENT.tar.gz, with --inject-job-run: not submitted either, the archive "
+      "left as it was", "#SBATCH --array=0,2-3\n" in sub and not injected
+      and "    ENT\n" in r.stdout, ([l for l in sub.splitlines() if "--array" in l], injected))
 shutil.rmtree(d, ignore_errors=True)
 
 print()

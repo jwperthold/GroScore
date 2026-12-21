@@ -855,7 +855,7 @@ Only the last status line of a structure in `results_0.gs` counts. Any other sta
 
 **BROKEN status**: Protein loop connectivity failed validation. Check your input structure for missing residues or chain breaks.
 
-**ENTANGLED status**: Topological knots detected. The protein structure may have threading artifacts that would invalidate pulling simulations.
+**ENTANGLED status**: Topological knots detected. The protein structure may have threading artifacts that would invalidate pulling simulations. Neither `groscore.py --restart` nor `groscore_fe.py --restart` submits such a structure again, since its job would check the same minimised frame and find the same; each names it under `NOT SUBMITTED`. To submit one again on purpose, after changing or removing its setup files, append the line `<ID> SETUP_RUNNING` to `results_0.gs`.
 
 **SETUP_RUNNING status**: A setup is in progress, or was interrupted (resubmit with `--restart`). It is not a failure. `groscore.py` does not score the structure until the setup ends in `OK` and writes `SETUP_RUNNING` in place of its score; `groscore_fe.py` scores the repeats the structure already has, or lists it as `PENDING`.
 
