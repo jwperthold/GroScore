@@ -3,9 +3,11 @@
 
 sbatch reads #SBATCH directives only from the leading block of a script: comments
 and blank lines between them are fine, but the FIRST executable line ends the block
-and every directive after it is ignored without a word. groscore_fe.py appends
---job-name and --array to the template and then writes shell code, so a template
-that ends in shell, or a directive added below the code, disables itself.
+and every directive after it is ignored without a word. The orchestrators append
+their own directives to the template (groscore.py --array; groscore_fe.py none of
+its own since 2026-12-22, when the per-task --job-name went, so the template's -J
+names every job) and then write shell code, so a template that ends in shell, or a
+directive added below the code, disables itself.
 
 That is worth pinning because the failure is invisible: the job still runs, just
 without the option. The --exclude line added in this repo sits below a long comment

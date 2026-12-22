@@ -722,10 +722,15 @@ def setup_and_submit(structids, structchains):
   local_jobs = []
   counts = {"setup": 0, "prep": 0, "leg": 0, "archive": 0, "sequential": 0}
 
-  def slurm_job(path, name, body, extra=(), dep=None):
+  # NO --job-name HERE. The template's own #SBATCH -J names every job of a submission,
+  # as it does in the classic engine (USER 2026-12-22): a name appended after the
+  # template would be the last directive and would win over it. Which task a script is
+  # stands in its file name (all_<ID>.run, setup_<ID>.run, prep_<ID>_r<R>.run,
+  # leg_<ID>_r<R>_<leg>.run) and in the job id sbatch returns; nothing reads the name,
+  # every squeue call of job.run and job_fe.run asking by id.
+  def slurm_job(path, body, extra=(), dep=None):
     with open(path, "w") as f:
-      f.write(template + "\n")
-      f.write("#SBATCH --job-name=%s\n\n" % name)
+      f.write(template + "\n\n")
       f.write("export GROSCORE_NUMCYCLES=%d\n" % args.numruns)
       if args.threads_per_job is not None:
         f.write("export GROSCORE_MAX_NTOMP=%d\n" % args.threads_per_job)
@@ -780,7 +785,7 @@ def setup_and_submit(structids, structchains):
           extra = ["--gres=gpu:%d" % args.leg_gpus] if args.leg_gpus else []
         else:
           extra = leg_extra(biggest)
-        slurm_job(os.path.join("slurm_fe", "all_%s.run" % sid), "feall_%s" % sid,
+        slurm_job(os.path.join("slurm_fe", "all_%s.run" % sid),
                   extract_snippet(sid) + "cd %s || exit 1\n./job.run\n" % sid,
                   extra=extra)
       counts["sequential"] += 1
@@ -807,7 +812,7 @@ def setup_and_submit(structids, structchains):
                            "argv": ["./job.run", "--archive"], "env": dict(env),
                            "log": "../job_local_archive_%s.out" % sid})
       else:
-        slurm_job(os.path.join("slurm_fe", "archive_%s.run" % sid), "fearch_%s" % sid,
+        slurm_job(os.path.join("slurm_fe", "archive_%s.run" % sid),
                   "cd %s || exit 1\n./job.run --archive\n" % sid, extra=["--time=08:00:00"])
       counts["archive"] += 1
       print("  %s: all %d repeat(s) complete but not archived; %s its archive."
@@ -824,7 +829,7 @@ def setup_and_submit(structids, structchains):
                            "slots": P.N_PROBES, "gpu_all": True})
         setup_dep = "setup_%s" % sid
       else:
-        setup_dep = slurm_job(os.path.join("slurm_fe", "setup_%s.run" % sid), "fesetup_%s" % sid,
+        setup_dep = slurm_job(os.path.join("slurm_fe", "setup_%s.run" % sid),
                               extract_snippet(sid) + "cd %s || exit 1\n./job.run --setup\n" % sid,
                               extra=setup_extra())
       counts["setup"] += 1
@@ -840,7 +845,6 @@ def setup_and_submit(structids, structchains):
           prep_dep = "prep_%s_r%d" % (sid, r)
         else:
           prep_dep = slurm_job(os.path.join("slurm_fe", "prep_%s_r%d.run" % (sid, r)),
-                               "feprep_%s_r%d" % (sid, r),
                                extract_snippet(sid) + "cd %s || exit 1\n./job.run --prep %d\n" % (sid, r),
                                dep=setup_dep)
         counts["prep"] += 1
@@ -856,7 +860,6 @@ def setup_and_submit(structids, structchains):
                              "slots": sizes[l], "gpu_all": True})
         else:
           slurm_job(os.path.join("slurm_fe", "leg_%s_r%d_%s.run" % (sid, r, l)),
-                    "fe%s_%s_r%d" % (l[:3], sid, r),
                     extract_snippet(sid) + "cd %s || exit 1\n./job.run --leg %s %d\n" % (sid, l, r),
                     extra=leg_extra(sizes[l]), dep=prep_dep)
         counts["leg"] += 1

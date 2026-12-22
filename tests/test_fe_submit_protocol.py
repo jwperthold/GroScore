@@ -644,9 +644,11 @@ check("  the archive job with a short time limit, the leg without a preparation 
       calls)
 script = open(os.path.join(run, "slurm_fe", "archive_COMPLETE.run")).read() \
     if os.path.exists(os.path.join(run, "slurm_fe", "archive_COMPLETE.run")) else ""
-check("the archive job: the template, its name, the total, --archive",
+check("the archive job: the template, its marker, no name of its own, the total, --archive",
       script.startswith(open(os.path.join(REPO, "slurm", "workstation.sh")).read().rstrip("\n") + "\n")
-      and "#SBATCH --job-name=fearch_COMPLETE\n\n" in script
+      and script.rstrip("\n").split("\n\n")[0].endswith(
+          "# GroScore SLURM template: workstation")
+      and "--job-name" not in script
       and script.endswith("export GROSCORE_NUMCYCLES=2\ncd COMPLETE || exit 1\n./job.run --archive\n"),
       script)
 check("COMPLETE says why it gets one",
