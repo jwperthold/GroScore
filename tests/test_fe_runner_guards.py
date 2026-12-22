@@ -1410,11 +1410,24 @@ with tempfile.TemporaryDirectory() as tmp:
           and "remove fe_r1/unbindC/ to run it from step 0 instead." in r.stdout,
           (ls(os.path.join(s15e, "fe_r1", "unbindC", "s00"), 12), r.stdout[-400:]))
 
+    # WHAT IS MEASURED HERE: the watchdog's own latency, not the task's wall clock.
+    # ladder_watchdog polls every second while the limit is under 5 min and reports the
+    # stall it saw, so "no state wrote any output for N s" must be at least the limit
+    # (it may not fire early) and barely above it. The task around it is stub grompp
+    # calls and poll loops whose cost belongs to the machine: a "took < 60" bound here
+    # failed at 69 s on a login node while the watchdog itself had fired at 3 s of 3
+    # (2026-12-22). That the hang was cut short at all needs no clock either, since a
+    # fake mdrun left to finish writes neither watchdog.stopped nor this line.
+    STALL_MIN, SLACK_S = 0.05, 30
+    stall_s = int(round(STALL_MIN * 60))
     s15f = crafted(sb, "S15f", proto=WANT_ID, prepared=True)
     t0 = time.time()
     r = sb.job(s15f, ("--leg", "unbindC", "1"), GROSCORE_NUMCYCLES="2", GROSCORE_LEG_RETRIES="1",
-               GROSCORE_HREMD_STALL="0.05", FAKE_HREMD_HANG="120")
+               GROSCORE_HREMD_STALL=str(STALL_MIN), FAKE_HREMD_HANG="120")
     took = time.time() - t0
+    m_wd = re.search(r"WATCHDOG: leg unbindC r1 no state wrote any output for (\d+) s",
+                     r.stdout)
+    noticed = int(m_wd.group(1)) if m_wd else None
     pidf = os.path.join(s15f, "fe_r1", "unbindC", "s00", "fakepid")
     fake = int(open(pidf).read()) if os.path.isfile(pidf) else None
     alive = False
@@ -1423,10 +1436,12 @@ with tempfile.TemporaryDirectory() as tmp:
             os.kill(fake, 0); alive = True
         except OSError:
             pass
-    check("a hung ladder (no output for GROSCORE_HREMD_STALL=0.05 min): stopped in %.0f s" % took,
-          r.returncode == 1 and took < 60 and "WATCHDOG: leg unbindC r1 no state wrote any output"
-          in r.stdout and "no complete ladder after 1 attempt(s)" in r.stdout,
-          (r.returncode, round(took), r.stdout[-500:]))
+    check("a hung ladder (GROSCORE_HREMD_STALL=%s min): noticed after %s s of %d, task %.0f s"
+          % (STALL_MIN, noticed, stall_s, took),
+          r.returncode == 1 and noticed is not None
+          and stall_s <= noticed < stall_s + SLACK_S
+          and "no complete ladder after 1 attempt(s)" in r.stdout,
+          (r.returncode, noticed, stall_s, round(took), r.stdout[-500:]))
     check("  and its mdrun is gone", fake is not None and not alive, (fake, alive))
 
     # -----------------------------------------------------------------------
